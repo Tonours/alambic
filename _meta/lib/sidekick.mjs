@@ -611,7 +611,7 @@ export async function runSidekick(root, {
       if (actions.length >= maxActions) break
       let seeded = false
       try {
-        seeded = seedProposals ? seedFreshProposal(judgment) : false
+        seeded = seedProposals && !restoreFailure ? seedFreshProposal(judgment) : false
       } catch {
         rejected.push({ class: 'fresh_stamp', decision: 'reject', path: judgment.path, reason: 'oracle:fresh-stamp-v1 seed failed, skipped' })
         continue

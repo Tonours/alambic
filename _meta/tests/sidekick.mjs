@@ -1260,6 +1260,27 @@ try {
 
   {
     const vault = makeExpiryVault()
+    for (const side of ['north', 'south']) fs.writeFileSync(path.join(vault, `kb/${side}-stamp.md`), `---\ntype: finding\nstatus: verified\nsummary: "The ${side} stamp fixture note for the fresh seeding tests"\nsources:\n  - "https://docs.example.org/${side}-stamp"\ncreated: 2026-09-01\nupdated: 2026-09-01\ntags:\n  - stamping\n  - pairing\n  - sharing\n---\n\n# ${side} stamp\n\n${`The ${side} stamp note carries an aged claim (as of 2020-01-01) that awaits a human. `.repeat(4).trim()}\n`)
+    fs.appendFileSync(path.join(vault, 'kb/_index.md'), '- [[north-stamp]]\n- [[south-stamp]]\n')
+    const proposals = path.join(alambicStateDir(), 'proposals')
+    const control = await runSidekick(vault, { dryRun: true, seedProposals: true, writePulse: false })
+    const fresh = control.actions.filter((item) => item.type === 'fresh_review')
+    strict.ok(fresh.some((item) => item.seeded), 'the control run seeds the aged stamps')
+    fs.rmSync(proposals, { recursive: true, force: true })
+    const northFile = path.join(vault, 'kb/north-stamp.md')
+    hooks.afterApply = () => {
+      fs.writeFileSync(path.join(vault, 'kb/stray-red.md'), 'no frontmatter\n')
+      fs.appendFileSync(northFile, '\nconcurrent edit\n')
+    }
+    let failed
+    try { failed = await runSidekick(vault, { dryRun: false, applyStructural: true, seedProposals: true, writePulse: false }) } finally { hooks.afterApply = null }
+    strict.equal(failed.aborted, 'restore-failed', JSON.stringify(failed.actions.map((item) => item.type)))
+    strict.deepEqual(failed.actions.filter((item) => item.type === 'fresh_review' && item.seeded), [], 'an aborted run seeds no fresh-stamp proposal')
+    strict.equal(fs.existsSync(proposals) ? fs.readdirSync(proposals).length : 0, 0)
+  }
+
+  {
+    const vault = makeExpiryVault()
     writeDraft(vault, 'broken.md', { created: isoAgo(1), raw: null, body: `${draftBody}\n\n## Related\n\n- [[vanished-note]]` })
     writeBudget(3)
     fs.mkdirSync(path.join(alambicStateDir(), 'sidekick', 'rolled-back.json'), { recursive: true })
