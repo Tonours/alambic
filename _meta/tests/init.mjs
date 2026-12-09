@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // `alambic init` scaffolds only the publishable set: private patterns, the
-// live plan, and runtime caches never ship; repo tooling (.github) does.
+// live plan, runtime caches and the source vault's engine lock never ship;
+// repo tooling (.github) does.
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -43,8 +44,9 @@ try {
       fs.writeFileSync(path.join(dir, rel), 'maintainer or personal content\n')
     }
   }
+  const engineLock = '_meta/engine.lock.json'
   const publishable = spawnSync('git', ['-C', root, 'ls-files', '-z', '-co', '--exclude-standard'], { encoding: 'utf8' }).stdout.split('\0')
-    .filter((rel) => rel && !rel.startsWith('node_modules/') && fs.existsSync(path.join(root, rel)) && !maintainerOnly(rel) && !inboxCapture(rel))
+    .filter((rel) => rel && !rel.startsWith('node_modules/') && fs.existsSync(path.join(root, rel)) && !maintainerOnly(rel) && !inboxCapture(rel) && rel !== engineLock)
     .sort()
   const copied = listFiles(dest)
   const extraFiles = copied.filter((rel) => !publishable.includes(rel))
@@ -54,16 +56,17 @@ try {
   fs.writeFileSync(path.join(dest, 'docs/inbox/ai/attention-digest-test.md'), 'personal\n')
   writeFiles(dest, ['docs/inbox/manual/fallback-capture.md', ...maintainerFiles])
   fs.writeFileSync(path.join(dest, '.leak-patterns'), 'x\n')
+  fs.writeFileSync(path.join(dest, engineLock), '{}\n')
   fs.rmSync(path.join(dest, '.gitignore'))
   const copy = `${dest}-copy`
   const fallback = spawnSync(process.execPath, [path.join(dest, '_meta/alambic.mjs'), 'init', copy], { encoding: 'utf8', env: { ...process.env, GIT_CEILING_DIRECTORIES: path.dirname(dest) } })
   assert(fallback.status === 0, `fallback init failed: ${fallback.stderr}`)
-  for (const rel of ['docs/inbox/ai/attention-digest-test.md', '.leak-patterns', 'docs/inbox/manual/fallback-capture.md', ...maintainerFiles]) assert(!fs.existsSync(path.join(copy, rel)), `fallback init copied ${rel}`)
+  for (const rel of ['docs/inbox/ai/attention-digest-test.md', '.leak-patterns', engineLock, 'docs/inbox/manual/fallback-capture.md', ...maintainerFiles]) assert(!fs.existsSync(path.join(copy, rel)), `fallback init copied ${rel}`)
   for (const rel of ['docs/inbox/README.md', 'docs/inbox/ai/.gitkeep', '.github/workflows/ci.yml', '.gitignore', 'npm-shrinkwrap.json']) assert(fs.existsSync(path.join(copy, rel)), `fallback init missing ${rel}`)
   const gitSource = `${dest}-git-source`
   const seeded = spawnSync(process.execPath, [path.join(root, '_meta/alambic.mjs'), 'init', gitSource], { encoding: 'utf8' })
   assert(seeded.status === 0, `git-source init failed: ${seeded.stderr}`)
-  writeFiles(gitSource, ['docs/inbox/manual/tracked-capture.md', ...maintainerFiles])
+  writeFiles(gitSource, ['docs/inbox/manual/tracked-capture.md', engineLock, ...maintainerFiles])
   for (const argv of [['init', '-q'], ['add', '-A']]) {
     const git = spawnSync('git', ['-C', gitSource, ...argv], { encoding: 'utf8' })
     assert(git.status === 0, `git ${argv.join(' ')} failed in the git-source fixture: ${git.stderr}`)
@@ -72,7 +75,7 @@ try {
   const gitCopy = `${dest}-git-copy`
   const viaGit = spawnSync(process.execPath, [path.join(gitSource, '_meta/alambic.mjs'), 'init', gitCopy], { encoding: 'utf8' })
   assert(viaGit.status === 0, `git-path init failed: ${viaGit.stderr}`)
-  for (const rel of ['docs/inbox/manual/tracked-capture.md', 'docs/inbox/manual/untracked-capture.md', ...maintainerFiles]) assert(!fs.existsSync(path.join(gitCopy, rel)), `git-path init copied ${rel}`)
+  for (const rel of ['docs/inbox/manual/tracked-capture.md', 'docs/inbox/manual/untracked-capture.md', engineLock, ...maintainerFiles]) assert(!fs.existsSync(path.join(gitCopy, rel)), `git-path init copied ${rel}`)
   for (const rel of ['docs/inbox/README.md', 'docs/inbox/ai/.gitkeep', '.github/workflows/ci.yml']) assert(fs.existsSync(path.join(gitCopy, rel)), `git-path init missing ${rel}`)
   assert(!listFiles(gitCopy).some((rel) => maintainerOnly(rel) || inboxCapture(rel)), 'git-path init copied a maintainer file or an inbox capture')
   const again = spawnSync(process.execPath, [path.join(root, '_meta/alambic.mjs'), 'init', dest], { encoding: 'utf8' })
