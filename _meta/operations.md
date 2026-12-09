@@ -398,6 +398,37 @@ named `inflight-...` belongs to a swap or archive that never finished; moving
 it back to its original path restores the draft. Switching branch during the
 run cancels the commit.
 
+### Inbox drafts: oldest first, and expiry
+
+The sidekick judges every draft under `docs/inbox/`, oldest `created` first,
+until 3 are promoted or the daily budget is spent. A draft with no valid
+`created` (exactly one `created: YYYY-MM-DD` line in the leading frontmatter,
+naming a real day) is judged last. A kept draft is judged again each run
+without holding back the ones behind it. The duplicate check that asks a model
+stays capped at 30 requests per run; a draft that needs it past the cap is
+counted `unreached`.
+
+In apply mode a draft is moved to `docs/inbox/ai/processed/expired-<name>`
+when this run read and judged it, its `created` is more than 30 days old, and
+it does not parse or fails a check that depends on its own bytes (`parse_ok`,
+`no_secrets`, `has_type`, `has_summary`, `has_sources`,
+`sources_not_placeholder`, `has_tags`, `body_min`, `refuse_patterns`,
+`inbox_lane`). A draft failing only `sources_inspectable`, `budget_ok` or
+`update_or_unique` is kept: those depend on the host, the day or the vault.
+Never expired: drafts not reached, unreadable, without a valid `created`
+(a fresh clone gives every file today's mtime), awaiting review, `harvest-*`
+session drafts and `docs/inbox/manual/`. Restore one with
+`git show <commit>^:<path>`.
+
+`sidekick run --dry-run` lists `would_expire` and writes nothing; a would-promote
+counts like a promotion, so its walk stops where an apply run would. The sidekick
+report and the nightly's sidekick step, dry runs included, carry `freeform`
+counts: judged, promoted, would_promote, expired, would_expire, kept,
+kept_by_reason and unreached.
+
+The old drafts are judged from the oldest at up to 3 promotions per host per
+run; how fast the backlog shrinks depends on how many drafts pass.
+
 ### Secrets and platform
 
 The plist and the systemd unit hold paths, never secrets. Export

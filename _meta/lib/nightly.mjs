@@ -94,11 +94,19 @@ export function nightlyPreflight(root, { push = false, commit = push, env = proc
   return { ok: true, branch, target, head }
 }
 
-function step(root, name, command, argv, env) {
+function step(root, name, command, argv, env, summarize = null) {
   const result = spawnSync(command, argv, { cwd: root, env: { ...env, ALAMBIC_ROOT: root }, encoding: 'utf8', timeout: STEP_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 })
-  return { name, ok: result.status === 0, status: result.status ?? result.signal, ...(result.status === 0 ? {} : { error: tail(result.stderr || result.stdout) }) }
+  return { name, ok: result.status === 0, status: result.status ?? result.signal, ...(summarize?.(result.stdout) ?? {}), ...(result.status === 0 ? {} : { error: tail(result.stderr || result.stdout) }) }
 }
-const cliStep = (root, name, argv, env) => step(root, name, process.execPath, [path.join(ENGINE, 'alambic.mjs'), ...argv], env)
+const cliStep = (root, name, argv, env, summarize = null) => step(root, name, process.execPath, [path.join(ENGINE, 'alambic.mjs'), ...argv], env, summarize)
+const sidekickCounts = (stdout) => {
+  try {
+    const { freeform } = JSON.parse(stdout)
+    return freeform ? { freeform } : null
+  } catch {
+    return null
+  }
+}
 
 function stagePublishable(root, env) {
   const targets = COMMIT_PATHS.filter((item) => fs.existsSync(path.join(root, item)) || git(root, ['ls-files', '--error-unmatch', '--', item], env).ok)
@@ -407,7 +415,7 @@ function runSteps(root, { push, dryRun, env, distiller, journal, report, preflig
 function publishSteps(root, { push, dryRun, env, gateEnv, journal, report, preflight, suites, record, beforePush = null }) {
   if (env.TYPESAFE_API_KEY && !dryRun) report.steps.push(cliStep(root, 'enrich', ['enrich', '--apply', '--max', '40', '--json'], env))
   else report.steps.push({ name: 'enrich', ok: true, skipped_reason: dryRun ? 'dry-run' : 'no TYPESAFE_API_KEY' })
-  report.steps.push(cliStep(root, 'sidekick', ['sidekick', 'run', ...(dryRun ? ['--dry-run'] : ['--apply-all', '--max-freeform', '3']), '--max', '12', '--json'], env))
+  report.steps.push(cliStep(root, 'sidekick', ['sidekick', 'run', ...(dryRun ? ['--dry-run'] : ['--apply-all', '--max-freeform', '3']), '--max', '12', '--json'], env, sidekickCounts))
   const snapshot = dryRun ? null : publishableTree(root, env)
   if (snapshot && !snapshot.ok) return { ...report, reason: snapshot.reason, commit: null, pushed: false }
   const gates = (gateRoot) => [

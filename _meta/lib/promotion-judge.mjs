@@ -210,6 +210,19 @@ export function isSessionOrigin(data, relativePath = '') {
     || (Array.isArray(data?.sources) && data.sources.some((source) => SESSION_SOURCE.test(String(source))))
 }
 
+/**
+ * Same session tests as `isSessionOrigin`, read from the raw leading frontmatter
+ * block, for a draft the frontmatter parser rejects.
+ */
+export function isSessionText(text) {
+  const lines = String(text).split(/\r?\n/)
+  const close = lines.indexOf('---', 1)
+  const head = lines[0] === '---' ? lines.slice(1, close < 0 ? undefined : close) : []
+  return head.some((line) => /^origin:\s*(["']?)session-harvest\1\s*$/.test(line)
+    || /^trust:\s*(["']?)untrusted-session-data\1\s*$/.test(line)
+    || /^\s{2}-\s+(["']?)(claude|codex|pi):/i.test(line))
+}
+
 function inboxReceiptFile(stateHome, digest) {
   return path.join(alambicStateDir(stateHome), 'reviews', `inbox-${digest}.json`)
 }
@@ -479,6 +492,15 @@ export function archiveNoop(root, judgment) {
   if (archived === false) return { ok: false, error: 'target-changed-since-judged', path: judgment.path }
   if (!archived) return { ok: false, error: 'changed-since-judged', path: judgment.path }
   return { ok: true, mode: 'noop', path: judgment.path, changed: false }
+}
+
+/**
+ * Moves a judged inbox draft to `processed/expired-<name>`.
+ * `expected` is the sha256 of the judged bytes: a draft edited since is left in place.
+ * Returns the archive path, or null when the draft is gone or changed.
+ */
+export function archiveExpired(root, relativePath, expected) {
+  return archiveInboxSource(root, relativePath, 'expired', expected) || null
 }
 
 function insertRelated(text, link) {

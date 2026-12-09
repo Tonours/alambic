@@ -9,8 +9,10 @@ import {
   applyFreeformPromote,
   applyIndexEntry,
   applyStructuralWikilink,
+  archiveExpired,
   consumeFreeformBudget,
   freeformDailyBudget,
+  judgeFreeformContent,
   judgeFreeformNote,
   judgeFreshStamp,
   judgeIndexEntry,
@@ -18,6 +20,7 @@ import {
   judgeStructuralLink,
   archiveNoop,
   isSessionOrigin,
+  isSessionText,
   postApplyHealth,
   readInboxReceipt,
   readRaw,
@@ -26,7 +29,7 @@ import {
 } from './promotion-judge.mjs'
 import { bumpMetrics } from './harvest.mjs'
 import { askJev, noul } from './typesafe-judge.mjs'
-import { buildManifest, listStagedMarkdown, queryVault, validateVault } from './vault.mjs'
+import { buildManifest, createdDate, listStagedMarkdown, queryVault, validateVault } from './vault.mjs'
 import { parseMarkdownText } from './frontmatter.mjs'
 
 function stateDir() {
@@ -54,6 +57,12 @@ const NOOP_ORACLE_FAILURES = {
   stale_successor: new Set(['missing_successor_link']),
 }
 const DEDUPE_COVERAGE_MIN = 0.7
+const DEDUPE_REQUEST_CAP = 30
+const DEDUPE_NO_REQUEST = new Set(['no_candidates', 'disabled', 'credential_missing', 'invalid_configuration', 'invalid_request', 'unsafe_input', 'sdk_missing'])
+const EXPIRY_DAYS = 30
+const DAY_MS = 24 * 60 * 60 * 1000
+const DRAFT_BYTE_CHECKS = ['parse_ok', 'no_secrets', 'has_type', 'has_summary', 'has_sources', 'sources_not_placeholder', 'has_tags', 'body_min', 'refuse_patterns', 'inbox_lane']
+const HOST_DEPENDENT_CHECKS = ['sources_inspectable', 'budget_ok', 'update_or_unique']
 
 export function isNoop(judgment) {
   const allowed = NOOP_ORACLE_FAILURES[judgment.class]
@@ -100,6 +109,36 @@ function awaitsReview(root, file) {
   } catch {
     return false
   }
+}
+
+function failedChecks(judgment) {
+  return Object.entries(judgment.oracles || {}).filter(([, value]) => !value).map(([key]) => key)
+}
+
+/**
+ * Decides whether a judged draft that stays in the inbox may be archived as dead.
+ * Only a draft read and judged in this run, with a valid `created` older than the
+ * expiry age, expires, and only on a failure that depends on its own bytes.
+ * Returns { expire: true } or { keep: [reason, ...] }.
+ */
+function expiryVerdict(candidate, judgment, now) {
+  if (candidate.text === null) return { keep: ['unreadable'] }
+  if (!candidate.created) return { keep: ['no_valid_created'] }
+  if (judgment.path.startsWith('docs/inbox/manual/')) return { keep: ['manual_inbox'] }
+  if (judgment.session_origin || path.basename(judgment.path).startsWith('harvest-') || isSessionText(candidate.text)) return { keep: ['session_draft'] }
+  if (Math.floor((now - candidate.created.getTime()) / DAY_MS) <= EXPIRY_DAYS) return { keep: ['too_recent'] }
+  const failed = failedChecks(judgment)
+  if (judgment.oracles?.parse_ok === false) return { expire: true }
+  if (judgment.decision !== 'quarantine_ready') return { keep: ['not_quarantine_ready'] }
+  if (failed.some((key) => DRAFT_BYTE_CHECKS.includes(key))) return { expire: true }
+  const host = failed.filter((key) => HOST_DEPENDENT_CHECKS.includes(key))
+  return { keep: host.length ? host : ['not_quarantine_ready'] }
+}
+
+function byCreated(a, b) {
+  if (a.created && b.created) return a.created - b.created || a.order - b.order
+  if (a.created || b.created) return a.created ? -1 : 1
+  return a.order - b.order
 }
 
 export async function semanticDedupe(root, judgment, options = {}) {
@@ -251,6 +290,11 @@ export async function runSidekick(root, {
   // 4) Freeform inbox promote (oracle + daily budget)
   let freeformApplied = 0
   let remaining = budget.remaining
+  const drafts = { judged: 0, promoted: 0, would_promote: 0, expired: 0, would_expire: 0, kept: 0, unreached: 0, noop: 0, kept_by_reason: {} }
+  const expired = []
+  const wouldExpire = []
+  let candidates = []
+  let walking = false
   try {
     const staged = listStagedMarkdown(root)
       .filter((file) => !file.includes(`${path.sep}processed${path.sep}`))
@@ -266,50 +310,111 @@ export async function runSidekick(root, {
       if (judgment.decision === 'noop') recordNoop(judgment)
       else reviewRequired.push({ path: judgment.path, decision: 'review_required', suggested_action: `alambic review --inbox ${judgment.path} --decision accept|reject --reason TEXT` })
     }
-    const inboxFiles = staged.filter((file) => !pending.includes(file)).slice(-30)
+    candidates = staged.filter((file) => !pending.includes(file)).map((file, order) => {
+      let text = null
+      try {
+        text = fs.readFileSync(file, 'utf8')
+      } catch {
+        text = null
+      }
+      return { file, text, order, created: text === null ? null : createdDate(text) }
+    }).sort(byCreated)
+    walking = true
+    const freeformWrites = !dryRun && applyFreeform
+    const now = Date.now()
+    let walkRemaining = remaining
+    let promotions = 0
+    let requests = 0
+    const keep = (reasons) => {
+      drafts.kept += 1
+      for (const reason of reasons) drafts.kept_by_reason[reason] = (drafts.kept_by_reason[reason] || 0) + 1
+    }
+    const settle = (candidate, judgment) => {
+      const verdict = expiryVerdict(candidate, judgment, now)
+      if (verdict.keep) return keep(verdict.keep)
+      if (!freeformWrites) {
+        drafts.would_expire += 1
+        wouldExpire.push(judgment.path)
+        return undefined
+      }
+      let archived = null
+      try {
+        archived = archiveExpired(root, judgment.path, sha256(candidate.text))
+      } catch {
+        return keep(['archive_failed'])
+      }
+      if (!archived) return keep(['changed_since_judged'])
+      drafts.expired += 1
+      expired.push(judgment.path)
+      return undefined
+    }
 
-    for (const file of inboxFiles) {
-      if (freeformApplied >= maxFreeform || remaining <= 0) break
-      const lexicalJudgment = judgeFreeformNote(root, file, { freeformBudgetRemaining: remaining })
-      const deduped = applyFreeform && !dryRun && dedupeCanChange(lexicalJudgment) ? await semanticDedupe(root, lexicalJudgment, semanticOptions) : lexicalJudgment
-      const judgment = reviewGate(deduped, readRaw(root, deduped.path), undefined)
+    for (const candidate of candidates) {
+      if (promotions >= maxFreeform || walkRemaining <= 0) break
+      const { file } = candidate
+      const lexicalJudgment = candidate.text === null
+        ? judgeFreeformNote(root, file, { freeformBudgetRemaining: walkRemaining })
+        : judgeFreeformContent(root, file, candidate.text, { freeformBudgetRemaining: walkRemaining })
+      let deduped = lexicalJudgment
+      if (freeformWrites && dedupeCanChange(lexicalJudgment)) {
+        if (requests >= DEDUPE_REQUEST_CAP) continue
+        deduped = await semanticDedupe(root, lexicalJudgment, semanticOptions)
+        if (!DEDUPE_NO_REQUEST.has(deduped.semantic?.reason)) requests += 1
+      }
+      drafts.judged += 1
+      const judgment = reviewGate(deduped, candidate.text ?? '', undefined)
       if (judgment.decision === 'noop') {
+        drafts.noop += 1
         recordNoop(judgment)
         continue
       }
       if (judgment.decision === 'review_required') {
         reviewRequired.push(judgment)
+        keep(['awaiting_review'])
         continue
       }
       if (judgment.decision === 'reject') {
         rejected.push(judgment)
+        settle(candidate, judgment)
         continue
       }
       if (judgment.decision === 'quarantine_ready') {
         quarantined.push(judgment)
+        settle(candidate, judgment)
         continue
       }
       // auto_apply
-      if (dryRun || !applyFreeform) {
+      if (!freeformWrites) {
         actions.push({ type: 'freeform_promote', judgment, applied: false })
+        drafts.would_promote += 1
+        promotions += 1
+        walkRemaining -= 1
         continue
       }
       const result = applyFreeformPromote(root, judgment)
       if (!result.ok) {
         rejected.push({ ...judgment, apply_error: result.error })
+        keep(['apply_failed'])
         continue
       }
       consumeFreeformBudget()
       remaining -= 1
+      walkRemaining -= 1
+      promotions += 1
       freeformApplied += 1
+      drafts.promoted += 1
       if (judgment.session_origin) bumpMetrics(null, { promoted: 1 })
       const health = postApplyHealth(root)
       writeOracleAudit(judgment.reason, { kind: 'freeform_promote', path: result.path })
       actions.push({ type: 'freeform_promote', judgment, applied: true, result, health })
       if (!health.ok) break
     }
-  } catch {
-    // staged roots optional
+    drafts.unreached = candidates.length - drafts.judged
+  } catch (error) {
+    if (walking) {
+      drafts.unreached = candidates.length - drafts.judged
+      drafts.error = error instanceof Error ? error.message : String(error)
+    }
   }
 
   // 5) FRESH-2 aged stamps → pending noop proposals (advisory only: the
@@ -386,6 +491,9 @@ export async function runSidekick(root, {
       review_required: reviewRequired.length,
       freeform_applied: freeformApplied,
     },
+    freeform: drafts,
+    expired,
+    would_expire: wouldExpire,
     actions,
     rejected: rejected.slice(0, 25),
     quarantined: quarantined.slice(0, 20),
