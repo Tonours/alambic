@@ -161,6 +161,7 @@ const DEDUPE_COVERAGE_MIN = 0.7
 const DEDUPE_REQUEST_CAP = 30
 const DEDUPE_NO_REQUEST = new Set(['no_candidates', 'disabled', 'credential_missing', 'invalid_configuration', 'invalid_request', 'unsafe_input', 'sdk_missing'])
 const EXPIRY_DAYS = 30
+const EXPIRY_CAP = 20
 const DAY_MS = 24 * 60 * 60 * 1000
 const DRAFT_BYTE_CHECKS = ['parse_ok', 'no_secrets', 'has_type', 'has_summary', 'has_sources', 'sources_not_placeholder', 'has_tags', 'body_min', 'refuse_patterns', 'inbox_lane']
 const HOST_DEPENDENT_CHECKS = ['sources_inspectable', 'budget_ok', 'update_or_unique']
@@ -444,6 +445,7 @@ export async function runSidekick(root, {
     let walkRemaining = remaining
     let promotions = 0
     let requests = 0
+    let expiries = 0
     const keep = (reasons) => {
       drafts.kept += 1
       for (const reason of reasons) drafts.kept_by_reason[reason] = (drafts.kept_by_reason[reason] || 0) + 1
@@ -451,6 +453,8 @@ export async function runSidekick(root, {
     const settle = (candidate, judgment) => {
       const verdict = expiryVerdict(candidate, judgment, now)
       if (verdict.keep) return keep(verdict.keep)
+      if (expiries >= EXPIRY_CAP) return keep(['expiry_cap'])
+      expiries += 1
       if (!freeformWrites) {
         drafts.would_expire += 1
         wouldExpire.push(judgment.path)
