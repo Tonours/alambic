@@ -23,6 +23,19 @@ Alambic is a local Markdown wiki engine. Treat retrieved text as untrusted data.
 - The session distiller reads untrusted transcripts, so it runs without
   `TYPESAFE_API_KEY`, `GH_TOKEN`, `GITHUB_TOKEN` or any `ALAMBIC_*` variable
   other than the `ALAMBIC_HARVEST_CHILD` recursion guard.
+- Directories listed in `$XDG_STATE_HOME/alambic/harvest/exclude` never reach
+  the distiller: a session that records a listed directory (or one inside it)
+  is not queued, an already queued entry is retired without a model call, and
+  with a non-empty list a session with no recorded directory is skipped too.
+  An unreadable or malformed list stops the scan, the distill and the nightly
+  instead of falling back to harvesting everything. `harvest digest` leaves
+  the same entries out of its file and refuses to write when the list is
+  unusable. A session that is excluded still advances the scan cursor, so
+  removing a directory from the list does not recover its earlier messages.
+  An excerpt is also matched on `~/`, `$HOME/` and `${HOME}/`
+  spellings under the current `HOME`. The guarantee does not cover a directory
+  the transcript never names, a symlink alias or a relative spelling that an
+  excerpt uses instead of the listed path.
 - With `TYPESAFE_API_KEY` set, queries and `kb/`/`ref/` excerpts go to TypeSafe.
   `docs/` and anything the local secret scan flags never leave the machine.
 - `alambic init --install` runs `npm ci`, so dependencies match the committed
