@@ -9,6 +9,7 @@ entrypoints. It is not a chat dump, scratchpad, or secret store.
 - `kb/` — one durable idea per note
 - `ref/` — operating entrypoints
 - `_meta/` — CLI, schema, validator, MCP
+- `scripts/` — optional, repo-local helper scripts
 
 ## Frontmatter
 
