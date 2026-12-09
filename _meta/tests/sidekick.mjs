@@ -1,7 +1,9 @@
 #!/usr/bin/env node
+import strict from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import {
   applyFreeformPromote,
@@ -10,7 +12,9 @@ import {
   judgeFreeformNote,
   judgeStaleSuccessor,
   judgeStructuralLink,
+  writeInboxReceipt,
 } from '../lib/promotion-judge.mjs'
+import { alambicStateDir } from '../lib/state-dir.mjs'
 import { buildOracleReadyDraft } from '../lib/attention/compile.mjs'
 import { dedupeCanChange, isNoop, runSidekick, semanticDedupe } from '../lib/sidekick.mjs'
 
@@ -643,4 +647,229 @@ ${text}
 }
 
 fs.rmSync(tmp, { recursive: true, force: true })
+
+// Oldest first walk and expiry of drafts that can never pass
+const DAY_MS = 24 * 60 * 60 * 1000
+const isoAgo = (days) => new Date(Date.now() - days * DAY_MS).toISOString().slice(0, 10)
+const draftBody = 'Durable reusable finding body for the draft expiry fixtures. '.repeat(6)
+const expiryVaults = []
+
+function makeExpiryVault() {
+  const vault = fs.mkdtempSync(path.join(os.tmpdir(), 'alambic-expiry-'))
+  expiryVaults.push(vault)
+  for (const dir of ['kb', 'ref', 'docs/inbox/ai', 'docs/inbox/manual', '_meta']) fs.mkdirSync(path.join(vault, dir), { recursive: true })
+  fs.copyFileSync(path.join(ROOT, '_meta/note.schema.json'), path.join(vault, '_meta/note.schema.json'))
+  fs.copyFileSync(path.join(ROOT, 'ref/knowledge-health.base'), path.join(vault, 'ref/knowledge-health.base'))
+  for (const file of ['CLAUDE.md', 'AGENTS.md', 'README.md']) fs.writeFileSync(path.join(vault, file), '# t\n')
+  fs.writeFileSync(path.join(vault, 'package.json'), '{}\n')
+  fs.writeFileSync(path.join(vault, 'kb/_index.md'), '---\ntype: reference\nstatus: verified\nupdated: 2026-09-01\ntags:\n  - index\n---\n\n# Index\n\n## Active durable notes\n\n- [[capture-quarantine-before-kb]]\n')
+  fs.writeFileSync(path.join(vault, 'kb/capture-quarantine-before-kb.md'), `---\ntype: finding\nstatus: verified\nsummary: "Capture quarantine before kb durable note for the expiry tests"\nsources:\n  - "https://docs.example.org/capture-quarantine"\ncreated: 2026-09-01\nupdated: 2026-09-01\ntags:\n  - capture\n---\n\n# Capture quarantine before kb\n\n${'Capture goes to the inbox first and waits for the judge before any durable write. '.repeat(4).trim()}\n`)
+  return vault
+}
+
+function writeDraft(vault, name, { created = isoAgo(1), summary, sources = ['https://docs.example.org/draft-expiry'], body = draftBody, dir = 'ai', raw = null, ageDays = null, session = false, mode = null } = {}) {
+  const title = `Fixture ${name.replace(/\.md$/, '')} marker${expiryVaults.length}`
+  const text = raw ?? `---\ntype: finding\nstatus: draft\nsummary: "${summary || `${title} summary for the draft expiry tests`}"\nsources:\n${sources.map((source) => `  - "${source}"`).join('\n')}\n${session ? 'origin: session-harvest\ntrust: untrusted-session-data\n' : ''}${created ? `created: ${created}\n` : ''}updated: 2026-09-24\ntags:\n  - retrieval\n---\n\n# ${title}\n\n${body}\n`
+  const file = path.join(vault, 'docs/inbox', dir, name)
+  fs.writeFileSync(file, text)
+  if (ageDays !== null) fs.utimesSync(file, new Date(Date.now() - ageDays * DAY_MS), new Date(Date.now() - ageDays * DAY_MS))
+  if (mode !== null) fs.chmodSync(file, mode)
+  return `docs/inbox/${dir}/${name}`
+}
+
+const deadDraft = (...head) => `---\n${head.join('\n')}\nThis line is not a frontmatter pair\n---\n\n# Dead draft\n\n${draftBody}\n`
+const writeBudget = (max) => {
+  const file = path.join(alambicStateDir(), 'sidekick', 'freeform-budget.json')
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, JSON.stringify({ date: new Date().toISOString().slice(0, 10), count: 0, max }))
+}
+const snapshot = (vault) => JSON.stringify(['docs', 'kb', 'ref'].flatMap((top) => fs.readdirSync(path.join(vault, top), { recursive: true }).map(String)
+  .filter((rel) => fs.statSync(path.join(vault, top, rel)).isFile()).sort().map((rel) => [top, rel, fs.readFileSync(path.join(vault, top, rel), 'utf8')])))
+const walk = async (vault, { apply = true, maxFreeform = 3, budget = 3, semanticOptions } = {}) => {
+  writeBudget(budget)
+  const report = await runSidekick(vault, { dryRun: !apply, applyFreeform: apply, applyStructural: false, maxFreeform, seedProposals: false, writePulse: false, semanticOptions })
+  strict.equal(report.aborted, undefined, JSON.stringify(report))
+  return report
+}
+const expiredName = (name) => `docs/inbox/ai/processed/expired-${name}`
+const present = (vault, rel) => fs.existsSync(path.join(vault, rel))
+
+try {
+  {
+    const vault = makeExpiryVault()
+    const names = []
+    for (let index = 0; index < 35; index += 1) {
+      const name = `d${String((index * 17) % 35).padStart(2, '0')}.md`
+      names.push([name, index + 1])
+      writeDraft(vault, name, { created: isoAgo(index + 1), sources: ['no/such/source.md'] })
+    }
+    const report = await walk(vault, { apply: false })
+    strict.equal(report.freeform.judged, 35, 'every freeform draft is a candidate, no last-30 window')
+    strict.equal(report.freeform.unreached, 0)
+    strict.deepEqual(report.quarantined.map((item) => item.path), names.sort((a, b) => b[1] - a[1]).slice(0, 20).map(([name]) => `docs/inbox/ai/${name}`), 'drafts are judged by created ascending')
+    strict.deepEqual(report.would_expire, [], 'a draft failing only sources_inspectable is never a would_expire')
+    strict.deepEqual(report.freeform.kept_by_reason, { sources_inspectable: 5, too_recent: 30 })
+  }
+
+  {
+    const vault = makeExpiryVault()
+    for (let index = 0; index < 31; index += 1) writeDraft(vault, `k${String(index).padStart(2, '0')}.md`, { created: isoAgo(40 + index), sources: ['no/such/source.md'] })
+    writeDraft(vault, 'a-promotable.md', { created: isoAgo(1) })
+    const report = await walk(vault)
+    strict.equal(report.freeform.promoted, 1, 'a promotable draft behind 31 kept drafts is promoted in the same run')
+    strict.equal(report.freeform.judged, 32)
+    strict.equal(report.freeform.kept, 31)
+    strict.equal(report.freeform.expired, 0)
+    strict.deepEqual(fs.readdirSync(path.join(vault, 'docs/inbox/ai/processed')), [fs.readdirSync(path.join(vault, 'docs/inbox/ai/processed'))[0]])
+    strict.match(fs.readdirSync(path.join(vault, 'docs/inbox/ai/processed'))[0], /^(created|updated)-a-promotable\.md$/)
+  }
+
+  {
+    const vault = makeExpiryVault()
+    writeDraft(vault, 'dead-31.md', { raw: deadDraft(`created: ${isoAgo(31)}`) })
+    writeDraft(vault, 'dead-29.md', { raw: deadDraft(`created: ${isoAgo(29)}`) })
+    writeDraft(vault, 'dead-twice.md', { raw: deadDraft(`created: ${isoAgo(90)}`, `created: ${isoAgo(91)}`) })
+    writeDraft(vault, 'dead-feb31.md', { raw: deadDraft('created: 2026-02-31') })
+    writeDraft(vault, 'dead-unreadable.md', { raw: deadDraft(`created: ${isoAgo(90)}`), ageDays: 90 })
+    writeDraft(vault, 'dead-undated.md', { raw: deadDraft('updated: 2026-01-01'), ageDays: 90 })
+    writeDraft(vault, 'only-sources.md', { created: isoAgo(90), sources: ['no/such/source.md'] })
+    writeDraft(vault, 'short-and-sources.md', { created: isoAgo(90), sources: ['no/such/source.md'], body: 'Too short.' })
+    writeDraft(vault, 'harvest-session.md', { created: isoAgo(90), body: 'Too short.', session: true })
+    writeDraft(vault, 'quoted-origin.md', { raw: deadDraft(`created: ${isoAgo(90)}`, 'origin: "session-harvest"') })
+    writeDraft(vault, 'claude-source.md', { raw: deadDraft(`created: ${isoAgo(90)}`, 'sources:', '  - claude:2026-09-24-abc') })
+    writeDraft(vault, 'harvest-pending.md', { created: isoAgo(90), session: true })
+    writeDraft(vault, 'tagged-session.md', { created: isoAgo(90), body: 'Too short.', session: true })
+    writeDraft(vault, 'manual-short.md', { created: isoAgo(90), body: 'Too short.', dir: 'manual' })
+    for (const rel of ['docs/inbox/ai/harvest-session.md', 'docs/inbox/ai/tagged-session.md']) {
+      writeInboxReceipt(undefined, { inboxPath: rel, text: fs.readFileSync(path.join(vault, rel), 'utf8'), decision: 'accept', reason: 'reviewed for the expiry fixture', sessionOrigin: true })
+    }
+    await walk(vault, { apply: false })
+    fs.chmodSync(path.join(vault, 'docs/inbox/ai/dead-unreadable.md'), 0)
+    const report = await walk(vault)
+    const archivedNames = fs.readdirSync(path.join(vault, 'docs/inbox/ai/processed')).sort()
+    strict.deepEqual(archivedNames, ['expired-dead-31.md', 'expired-short-and-sources.md'], 'only drafts that cannot pass on their own bytes expire')
+    strict.deepEqual(report.expired.sort(), ['docs/inbox/ai/dead-31.md', 'docs/inbox/ai/short-and-sources.md'])
+    for (const kept of ['dead-29', 'dead-twice', 'dead-feb31', 'dead-undated', 'only-sources', 'harvest-session', 'harvest-pending', 'tagged-session', 'quoted-origin', 'claude-source']) strict.equal(present(vault, `docs/inbox/ai/${kept}.md`), true, `${kept} is kept`)
+    strict.equal(present(vault, 'docs/inbox/manual/manual-short.md'), true, 'a manual draft is kept')
+    strict.equal(present(vault, 'docs/inbox/ai/dead-unreadable.md'), true, 'an unreadable draft is kept')
+    strict.equal(report.freeform.expired, 2)
+    strict.equal(report.freeform.promoted, 0)
+    strict.equal(report.freeform.kept_by_reason.sources_inspectable, 1, 'a draft failing only sources_inspectable is counted with that reason')
+    strict.equal(report.freeform.kept_by_reason.unreadable, 1)
+    strict.equal(report.freeform.kept_by_reason.no_valid_created, 3)
+    strict.equal(report.freeform.kept_by_reason.session_draft, 4)
+    strict.equal(report.freeform.kept_by_reason.manual_inbox, undefined, 'an unreviewed manual draft is outside the autonomous lane')
+    strict.equal(report.freeform.kept_by_reason.too_recent, 1)
+    fs.chmodSync(path.join(vault, 'docs/inbox/ai/dead-unreadable.md'), 0o600)
+  }
+
+  {
+    const build = () => {
+      const vault = makeExpiryVault()
+      writeDraft(vault, 'ahead.md', { raw: deadDraft(`created: ${isoAgo(60)}`) })
+      for (const [name, age] of [['p1', 50], ['p2', 49], ['p3', 48]]) writeDraft(vault, `${name}.md`, { created: isoAgo(age) })
+      writeDraft(vault, 'behind.md', { raw: deadDraft(`created: ${isoAgo(31)}`) })
+      return vault
+    }
+    const dry = build()
+    const before = snapshot(dry)
+    const preview = await walk(dry, { apply: false })
+    strict.deepEqual(preview.would_expire, ['docs/inbox/ai/ahead.md'], 'a candidate behind the third would-promote is not reached')
+    strict.equal(preview.freeform.would_promote, 3)
+    strict.equal(preview.freeform.promoted, 0)
+    strict.equal(preview.freeform.would_expire, 1)
+    strict.equal(preview.freeform.unreached, 1)
+    strict.equal(snapshot(dry), before, 'a dry run writes nothing in the vault')
+    const live = build()
+    const applied = await walk(live)
+    strict.deepEqual(applied.expired, ['docs/inbox/ai/ahead.md'])
+    strict.equal(applied.freeform.promoted, 3)
+    strict.equal(applied.freeform.unreached, 1)
+    strict.equal(present(live, 'docs/inbox/ai/behind.md'), true, 'an unreached draft is kept')
+    strict.equal(present(live, expiredName('ahead.md')), true)
+  }
+
+  {
+    const vault = makeExpiryVault()
+    writeDraft(vault, 'a-undated.md', { created: null })
+    writeDraft(vault, 'b-dated.md', { created: isoAgo(5) })
+    writeDraft(vault, 'c-dated.md', { created: isoAgo(3) })
+    const report = await walk(vault, { maxFreeform: 2 })
+    strict.equal(report.freeform.promoted, 2)
+    strict.equal(present(vault, 'docs/inbox/ai/a-undated.md'), true, 'a draft without a valid created is judged last')
+    strict.deepEqual(fs.readdirSync(path.join(vault, 'docs/inbox/ai/processed')).map((name) => name.replace(/^(created|updated)-/, '')).sort(), ['b-dated.md', 'c-dated.md'])
+  }
+
+  {
+    const vault = makeExpiryVault()
+    for (let index = 0; index < 35; index += 1) writeDraft(vault, `m${String(index).padStart(2, '0')}.md`, { created: isoAgo(100 - index), summary: `Durable write ${'qwzxvk'.repeat(2)}${index} blorp` })
+    const client = coverClient(0.1)
+    const report = await walk(vault, { maxFreeform: 100, budget: 100, semanticOptions: { enabled: true, env: {}, client } })
+    strict.equal(client.calls, 30, 'the model-backed duplicate check stays capped at 30 requests per run')
+    strict.equal(report.freeform.promoted, 30)
+    strict.equal(report.freeform.unreached, 5, 'a draft left without the duplicate check is unreached')
+    strict.equal(report.freeform.expired, 0)
+  }
+
+  const identity = (f) => strict.equal(f.judged, f.promoted + f.would_promote + f.expired + f.would_expire + f.kept + f.noop, `judged is the sum of its outcomes: ${JSON.stringify(f)}`)
+
+  {
+    const vault = makeExpiryVault()
+    writeDraft(vault, 'covered.md', { raw: `---\ntype: finding\nstatus: draft\nsummary: "Capture quarantine before kb durable note for the expiry tests"\nsources:\n  - "https://docs.example.org/draft-expiry"\ncreated: ${isoAgo(60)}\nupdated: 2026-09-24\ntags:\n  - retrieval\n---\n\n# Capture quarantine before kb\n\n${'Capture goes to the inbox first and waits for the judge before any durable write. '.repeat(4).trim()}\n` })
+    writeDraft(vault, 'dead.md', { raw: deadDraft(`created: ${isoAgo(50)}`) })
+    writeDraft(vault, 'short.md', { created: isoAgo(45), sources: ['no/such/source.md'], body: 'Too short.' })
+    writeDraft(vault, 'fresh.md', { created: isoAgo(2), sources: ['no/such/source.md'] })
+    writeDraft(vault, 'good.md', { created: isoAgo(1) })
+    const report = await walk(vault)
+    strict.equal(report.freeform.noop, 1, 'a draft already covered by a note is counted noop')
+    strict.equal(report.freeform.expired, 2)
+    strict.equal(report.freeform.promoted, 1)
+    strict.equal(report.freeform.kept, 1)
+    identity(report.freeform)
+    const text = spawnSync(process.execPath, [path.join(ROOT, '_meta/alambic.mjs'), 'sidekick', 'run', '--dry-run'], { encoding: 'utf8', env: { ...process.env, ALAMBIC_ROOT: vault } })
+    strict.equal(text.status, 0, text.stderr)
+    strict.match(text.stdout, /^drafts: judged 1 {2}promoted 0 {2}would_promote 0 {2}expired 0 {2}would_expire 0 {2}noop 0 {2}kept 1 \(too_recent=1\) {2}unreached 0$/m)
+  }
+
+  {
+    const vault = makeExpiryVault()
+    writeDraft(vault, 'a.md', { created: isoAgo(2), sources: ['no/such/source.md'] })
+    for (const name of ['p1', 'p2', 'p3']) writeDraft(vault, `${name}.md`, { created: isoAgo(1) })
+    const preview = await walk(vault, { apply: false })
+    strict.equal(preview.freeform.would_promote, 3)
+    identity(preview.freeform)
+    const text = spawnSync(process.execPath, [path.join(ROOT, '_meta/alambic.mjs'), 'sidekick', 'run', '--dry-run'], { encoding: 'utf8', env: { ...process.env, ALAMBIC_ROOT: vault } })
+    strict.match(text.stdout, /^drafts: judged 4 {2}promoted 0 {2}would_promote 3 {2}expired 0 {2}would_expire 0 {2}noop 0 {2}kept 1 \(too_recent=1\) {2}unreached 0$/m)
+  }
+
+  {
+    const vault = makeExpiryVault()
+    for (const name of ['p1', 'p2', 'p3']) writeDraft(vault, `${name}.md`, { created: isoAgo(1), summary: `Durable write ${name}qwzxvkqwzxvk blorp` })
+    const broken = { enabled: true, env: {}, get client() { throw new Error('provider exploded') } }
+    const report = await walk(vault, { semanticOptions: broken })
+    strict.equal(report.freeform.error, 'provider exploded', 'a failure in the walk is reported, not swallowed')
+    strict.equal(report.freeform.unreached, 3, 'the drafts the walk did not reach are counted')
+    strict.equal(report.freeform.judged, 0)
+  }
+
+  {
+    const vault = makeExpiryVault()
+    writeDraft(vault, 'k.md', { created: isoAgo(90), sources: ['no/such/source.md'] })
+    for (const [name, age] of [['p1', 50], ['p2', 49], ['p3', 48], ['p4', 47]]) writeDraft(vault, `${name}.md`, { created: isoAgo(age) })
+    writeDraft(vault, 'dead.md', { raw: deadDraft(`created: ${isoAgo(40)}`) })
+    const first = await walk(vault)
+    strict.deepEqual({ ...first.freeform, kept_by_reason: undefined }, { judged: 4, promoted: 3, would_promote: 0, expired: 0, would_expire: 0, kept: 1, unreached: 2, noop: 0, kept_by_reason: undefined })
+    strict.deepEqual(first.freeform.kept_by_reason, { sources_inspectable: 1 })
+    identity(first.freeform)
+    const second = await walk(vault)
+    strict.deepEqual({ ...second.freeform, kept_by_reason: undefined }, { judged: 3, promoted: 1, would_promote: 0, expired: 1, would_expire: 0, kept: 1, unreached: 0, noop: 0, kept_by_reason: undefined })
+    strict.deepEqual(second.freeform.kept_by_reason, { sources_inspectable: 1 }, 'a kept draft is judged again and holds nobody back')
+    identity(second.freeform)
+    strict.deepEqual(second.expired, ['docs/inbox/ai/dead.md'])
+    strict.equal(present(vault, 'docs/inbox/ai/k.md'), true)
+  }
+} finally {
+  for (const vault of expiryVaults) fs.rmSync(vault, { recursive: true, force: true })
+}
+
 if (!process.exitCode) process.stdout.write('sidekick tests: ok\n')

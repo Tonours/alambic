@@ -82,6 +82,10 @@ const PROPOSAL_FIELDS = ['version', 'action', 'target', 'source_refs', 'trust', 
 function has(flag) { const i = args.indexOf(flag); if (i >= 0) { args.splice(i, 1); return true } return false }
 function option(flag, fallback) { const i = args.indexOf(flag); if (i < 0) return fallback; const value = args[i + 1]; args.splice(i, 2); return value }
 function output(value, json = false) { process.stdout.write(json ? `${JSON.stringify(value, null, 2)}\n` : `${value}\n`) }
+function draftsLine(drafts) {
+  const reasons = Object.entries(drafts.kept_by_reason || {}).map(([reason, count]) => `${reason}=${count}`).join(',')
+  return `drafts: judged ${drafts.judged}  promoted ${drafts.promoted}  would_promote ${drafts.would_promote}  expired ${drafts.expired}  would_expire ${drafts.would_expire}  noop ${drafts.noop}  kept ${drafts.kept}${reasons ? ` (${reasons})` : ''}  unreached ${drafts.unreached}${drafts.error ? `  error: ${drafts.error}` : ''}`
+}
 function humanTerminal() { return tty.isatty(0) }
 function stateDir() { return alambicStateDir() }
 function ensureState() {
@@ -587,6 +591,7 @@ try {
         `alambic sidekick (${mode || 'dry-run'})`,
         `ok: ${report.ok}  actions: ${report.counts?.actions || 0}  applied: ${report.counts?.applied || 0}  freeform: ${report.counts?.freeform_applied || 0}`,
         `rejected: ${report.counts?.rejected || 0}  quarantined: ${report.counts?.quarantined || 0}`,
+        ...(report.freeform ? [draftsLine(report.freeform)] : []),
         `budget freeform: ${report.freeform_budget?.count || 0}/${report.freeform_budget?.max || 3} today`,
         `autonomy: ${report.autonomy?.model}`,
         ...(report.actions || []).slice(0, 12).map((item) => `- ${item.type} applied=${Boolean(item.applied)} ${item.judgment?.reason || item.judgment?.path || ''}`),
