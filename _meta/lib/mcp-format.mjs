@@ -92,5 +92,6 @@ export function renderHealth(health) {
     `typesafe: ${oneLine(typesafe.state)}${typesafe.reason ? ` (${oneLine(typesafe.reason)})` : ''}`,
     `files: ${oneLine(health.snapshot?.files)}`,
     `snapshot: ${oneLine(health.snapshot?.source_snapshot_sha256).slice(0, 12)}`,
+    ...(health.nightly || []).map((warning) => `nightly health: ${oneLine(warning)}`),
   ].join('\n')
 }

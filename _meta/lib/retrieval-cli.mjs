@@ -100,11 +100,14 @@ export async function runRetrievalCommand({ root, command, args, cli = 'alambic'
     const query = args.join(' ').trim()
     if (!query) throw new Error(`usage: ${cli} session [--json] [--max-tokens N] [--l0] <question>`)
     const { contextPackWithJev, routeVaultWithJev } = await semanticVault()
+    const { loopHealth } = await import('./loop-health.mjs')
+    const nightly = (await loopHealth(root)).warnings
+    const entryText = nightly.length ? `${agentEntry} ${nightly.map((warning) => `nightly health: ${warning}`).join('; ')}` : agentEntry
     const manifest = buildManifest(root, false)
     const route = compactRoute(await routeVaultWithJev(root, query, { manifest }))
-    const envelopeTokens = Math.ceil(Buffer.byteLength(JSON.stringify({ query, route, agent_entry: agentEntry, pack: {} })) / 4)
+    const envelopeTokens = Math.ceil(Buffer.byteLength(JSON.stringify({ query, route, agent_entry: entryText, pack: {} })) / 4)
     const pack = await contextPackWithJev(root, query, { maxTokens: maxTokens - envelopeTokens, manifest, l0 })
-    const report = { query, route, agent_entry: agentEntry, pack }
+    const report = { query, route, agent_entry: entryText, pack }
     if (json) writeCompact(report)
     else {
       write([
@@ -113,7 +116,7 @@ export async function runRetrievalCommand({ root, command, args, cli = 'alambic'
         `route abstained: ${route.abstained} topics: ${route.topics.join(', ') || '(none)'}`,
         `context: selected=${pack.results.length} tokens=${pack.estimated_tokens} abstained=${pack.abstained}`,
         ...pack.results.map((item) => `- ${item.citation}`),
-        `entry: ${agentEntry}`,
+        `entry: ${entryText}`,
       ].join('\n'))
     }
   } else {

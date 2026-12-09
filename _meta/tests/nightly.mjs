@@ -991,6 +991,83 @@ try {
   }
   assert.equal(fs.existsSync(cloneDirectory), false)
   fs.writeFileSync(gitconfig, plainConfig)
+  {
+  const lastFile = path.join(state, 'harvest', 'nightly-last.json')
+  const readLast = () => JSON.parse(fs.readFileSync(lastFile, 'utf8'))
+  const seedLast = (record) => {
+    fs.mkdirSync(path.dirname(lastFile), { recursive: true })
+    fs.writeFileSync(lastFile, JSON.stringify(record))
+  }
+  const engineRoot = path.join(temp, 'engine-root')
+  const lockText = (commit) => `${JSON.stringify({ version: 1, source: '/a/engine', commit, files: {} })}\n`
+  fs.mkdirSync(path.join(engineRoot, '_meta'), { recursive: true })
+  fs.writeFileSync(path.join(engineRoot, '_meta/engine.lock.json'), lockText('a'.repeat(40)))
+  syncOther()
+  fs.writeFileSync(path.join(other, '_meta/engine.lock.json'), lockText('b'.repeat(40)))
+  pushOther('chore: lock the engine')
+  catchUpVault()
+  const healthRun = (extra = {}) => cloneNightly({}, { engineRoot, ...extra })
+  const seeded = { version: 1, started_at: '2026-01-01T00:00:00.000Z', result: 'red', reason: 'red gates: validate', commit: null, pushed: false, last_success_at: '2025-12-31T00:00:00.000Z', engine_lock_commit: 'd'.repeat(40), vault_lock_commit: 'e'.repeat(40) }
+  seedLast(seeded)
+  const seededBytes = fs.readFileSync(lastFile, 'utf8')
+
+  assert.equal(runNightly(vault, { push: true, dryRun: true, clone: true, env, suites: ['attention-compile'], engineRoot }).ok, true)
+  assert.equal(runNightly(vault, { push: true, dryRun: true, env, suites: ['attention-compile'], engineRoot }).ok, true)
+  assert.equal(fs.readFileSync(lastFile, 'utf8'), seededBytes, 'a dry run leaves the record alone')
+  assert.equal(runNightly(vault, { env, suites: ['attention-compile'], engineRoot }).ok, true)
+  assert.equal(fs.readFileSync(lastFile, 'utf8'), seededBytes, 'a run without --push leaves the record alone')
+
+  const { withHarvestLock } = await import('../lib/harvest.mjs')
+  let refused
+  const held = withHarvestLock(null, () => {
+    refused = healthRun()
+    return fs.readFileSync(lastFile, 'utf8')
+  })
+  assert.equal(refused.locked, true, JSON.stringify(refused))
+  assert.equal(held, seededBytes, 'a second --push run leaves the record to the holder')
+  assert.equal(fs.readFileSync(lastFile, 'utf8'), seededBytes)
+
+  const missingPatterns = healthRun({ env: { ...env, ALAMBIC_LEAK_PATTERNS_FILE: path.join(temp, 'no-such-patterns') } })
+  assert.equal(missingPatterns.ok, false)
+  const early = readLast()
+  assert.equal(early.result, 'red')
+  assert.match(early.reason, /leak pattern file/)
+  assert.equal(early.last_success_at, seeded.last_success_at, 'a run that fails before cloning keeps the last success time')
+  assert.equal(early.engine_lock_commit, seeded.engine_lock_commit)
+  assert.equal(early.vault_lock_commit, seeded.vault_lock_commit)
+  assert.equal(early.pushed, false)
+
+  const before = Date.now()
+  const good = healthRun()
+  assert.equal(good.ok, true, JSON.stringify(good))
+  const success = readLast()
+  assert.equal(success.version, 1)
+  assert.equal(success.result, 'ok')
+  assert.equal(success.reason, null)
+  assert.equal(success.commit, good.commit ?? null)
+  assert.equal(success.pushed, Boolean(good.pushed))
+  assert.ok(Date.parse(success.started_at) >= before - 1000)
+  assert.ok(Date.parse(success.last_success_at) >= Date.parse(success.started_at))
+  assert.equal(success.engine_lock_commit, 'a'.repeat(40))
+  assert.equal(success.vault_lock_commit, 'b'.repeat(40))
+  assert.deepEqual(fs.readdirSync(path.dirname(lastFile)).filter((name) => name.startsWith('nightly-last.json.')), [], 'the record is renamed into place')
+
+  syncOther()
+  fs.writeFileSync(path.join(other, '_meta/engine.lock.json'), lockText('c'.repeat(40)))
+  fs.writeFileSync(path.join(other, 'kb/broken-health.md'), 'no frontmatter\n')
+  pushOther('chore: lock moved, broken note')
+  const red = healthRun()
+  assert.equal(red.ok, false)
+  const after = readLast()
+  assert.equal(after.result, 'red')
+  assert.match(after.reason, /red gates/)
+  assert.equal(after.last_success_at, success.last_success_at, 'a red run keeps the last success time')
+  assert.equal(after.vault_lock_commit, 'c'.repeat(40), 'the lock commit read in the clone is recorded')
+  assert.equal(after.engine_lock_commit, 'a'.repeat(40))
+  rollBackRemote()
+  catchUpVault()
+
+  }
   }
 
   fs.mkdirSync(path.join(state, 'harvest/lock'), { recursive: true })

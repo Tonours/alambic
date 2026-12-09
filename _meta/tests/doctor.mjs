@@ -70,6 +70,98 @@ try {
   fs.mkdirSync(path.join(vault, '_meta/engine.lock.json'))
   const unreadable = cli('doctor')
   check(unreadable.status === 0 && /^ {2}- warning: engine file drifted from lock: engine lock unreadable/m.test(unreadable.stdout), `doctor must warn, not crash, on an unreadable lock (exit ${unreadable.status}): ${unreadable.stdout}${unreadable.stderr}`)
+
+  fs.rmSync(path.join(vault, '_meta/engine.lock.json'), { recursive: true, force: true })
+  const hour = 60 * 60 * 1000
+  const stateRoot = path.join(temp, 'state', 'alambic')
+  const lastFile = path.join(stateRoot, 'harvest', 'nightly-last.json')
+  const manifestFile = path.join(stateRoot, 'setup.json')
+  const iso = (ageHours) => new Date(Date.now() - ageHours * hour).toISOString()
+  const record = (extra = {}) => ({ version: 1, started_at: iso(1), result: 'ok', reason: null, commit: null, pushed: false, last_success_at: iso(1), engine_lock_commit: null, vault_lock_commit: null, ...extra })
+  const seed = (value) => {
+    fs.mkdirSync(path.dirname(lastFile), { recursive: true })
+    fs.writeFileSync(lastFile, JSON.stringify(value))
+  }
+  const schedule = (installed) => {
+    fs.mkdirSync(stateRoot, { recursive: true })
+    if (installed) fs.writeFileSync(manifestFile, JSON.stringify({ version: 1, vault, items: [{ id: 'launchd:schedule', harnesses: ['launchd'], kind: 'schedule', type: 'file', target: path.join(temp, 'no-such-plist') }] }))
+    else fs.rmSync(manifestFile, { force: true })
+  }
+  const surfaces = () => ({
+    status: cli('status'),
+    doctor: cli('doctor'),
+    session: cli('session', '--json', 'strict second brain'),
+  })
+  const mentions = (out, pattern) => Object.entries(out).filter(([, result]) => pattern.test(result.stdout)).map(([name]) => name).sort()
+  const all = ['doctor', 'session', 'status']
+
+  schedule(true)
+  seed(record({ result: 'red', reason: 'red gates: validate' }))
+  let seen = surfaces()
+  check(JSON.stringify(mentions(seen, /nightly health: .*red gates: validate/)) === JSON.stringify(all), `a red last run must show its reason on status, doctor and session: ${JSON.stringify(mentions(seen, /nightly health/))}`)
+  check(seen.doctor.status === 0, `a nightly warning must not change the doctor exit code: ${seen.doctor.status}`)
+  check(/^ {2}- warning: .*nightly health: .*red gates: validate/m.test(seen.doctor.stdout), `doctor must print the nightly warning as a warning line: ${seen.doctor.stdout}`)
+  check(JSON.parse(cli('doctor', '--json').stdout || '{}').nightly?.warnings?.length === 1, 'doctor --json must carry the nightly warnings')
+
+  seed(record({ last_success_at: iso(37) }))
+  seen = surfaces()
+  check(JSON.stringify(mentions(seen, /nightly health: .*older than 36 h/)) === JSON.stringify(all), `a success older than 36 h must be reported on all surfaces: ${JSON.stringify(mentions(seen, /nightly health/))}`)
+  seed(record({ last_success_at: iso(35) }))
+  check(mentions(surfaces(), /nightly health/).length === 0, 'a success within 36 h must stay silent')
+  seed(record())
+  check(mentions(surfaces(), /nightly health/).length === 0, 'a fresh success must stay silent')
+
+  schedule(false)
+  seed(record({ result: 'red', reason: 'red gates: validate', last_success_at: iso(100) }))
+  check(mentions(surfaces(), /nightly health/).length === 0, 'without an installed schedule nothing is reported')
+
+  const behind = { engine_lock_commit: 'a'.repeat(40), vault_lock_commit: 'b'.repeat(40) }
+  seed(record(behind))
+  seen = surfaces()
+  check(JSON.stringify(mentions(seen, /behind the vault's lock.*Engine directory/)) === JSON.stringify(['doctor', 'status']), `differing lock commits must be reported by status and doctor: ${JSON.stringify(mentions(seen, /behind/))}`)
+  check(seen.doctor.status === 0, 'engine drift against the lock must stay a warning')
+  seed(record({ engine_lock_commit: 'a'.repeat(40), vault_lock_commit: 'a'.repeat(40) }))
+  check(mentions(surfaces(), /behind the vault/).length === 0, 'equal lock commits must stay silent')
+  seed(record({ engine_lock_commit: 'a'.repeat(40) }))
+  check(mentions(surfaces(), /behind the vault/).length === 0, 'a record without both lock commits must stay silent')
+
+  schedule(true)
+  fs.rmSync(lastFile, { force: true })
+  const installedAgo = (hours) => { const when = new Date(Date.now() - hours * hour); fs.utimesSync(manifestFile, when, when) }
+  installedAgo(37)
+  seen = surfaces()
+  check(JSON.stringify(mentions(seen, /nightly health: scheduled but no run recorded since \d{4}-\d{2}-\d{2}/)) === JSON.stringify(all), `a schedule that never ran must be reported after 36 h: ${JSON.stringify(mentions(seen, /nightly health/))}`)
+  check(seen.doctor.status === 0, 'a missing record must stay a doctor warning')
+  installedAgo(1)
+  check(mentions(surfaces(), /nightly health/).length === 0, 'a schedule installed 1 h ago with no record is quiet')
+  installedAgo(37)
+  fs.writeFileSync(manifestFile, JSON.stringify({ version: 1, vault: path.join(temp, 'another-vault'), items: [{ id: 'launchd:schedule', harnesses: ['launchd'], kind: 'schedule', type: 'file', target: path.join(temp, 'no-such-plist') }] }))
+  installedAgo(37)
+  check(mentions(surfaces(), /nightly health/).length === 0, 'a schedule recorded for another vault is quiet')
+  schedule(false)
+
+  const feedbackFile = path.join(stateRoot, 'feedback', 'agent-counts.json')
+  fs.mkdirSync(path.dirname(feedbackFile), { recursive: true })
+  fs.writeFileSync(feedbackFile, JSON.stringify({ version: 1, hit: 3, miss: 0, stale: 0, wrong: 0 }))
+  check(cli('feedback', '--status', 'hit').status === 0, 'feedback on an older count file must succeed')
+  const oldCounts = JSON.parse(fs.readFileSync(feedbackFile, 'utf8'))
+  check(oldCounts.since === new Date().toISOString().slice(0, 10) && oldCounts.hit === 4, `an older count file gets since on its next write: ${JSON.stringify(oldCounts)}`)
+  fs.rmSync(feedbackFile)
+  check(cli('feedback', '--status', 'hit').status === 0, 'feedback must succeed')
+  const firstCounts = JSON.parse(fs.readFileSync(feedbackFile, 'utf8'))
+  check(firstCounts.since === new Date().toISOString().slice(0, 10), `the first write sets since: ${JSON.stringify(firstCounts)}`)
+  fs.writeFileSync(feedbackFile, JSON.stringify({ ...firstCounts, since: '2020-01-02' }))
+  check(cli('feedback', '--status', 'miss').status === 0, 'second feedback must succeed')
+  check(JSON.parse(fs.readFileSync(feedbackFile, 'utf8')).since === '2020-01-02', 'a later write keeps since')
+  check(/agent feedback: .* since 2020-01-02 on this machine/.test(cli('status').stdout), `status must print since with "on this machine": ${cli('status').stdout}`)
+
+  const dueNote = (name, reviewAfter, status = 'verified') => fs.writeFileSync(path.join(vault, 'kb', `${name}.md`), `---\ntype: finding\nstatus: ${status}\nsummary: "Review due fixture ${name}"\nsources:\n  - "https://docs.example.org/${name}"\ncreated: 2020-01-01\nupdated: 2020-01-01\nreview_after: ${reviewAfter}\ntags:\n  - fixture\n---\n\n# ${name}\n\nBody for ${name}.\n`)
+  for (const [index, name] of ['due-a', 'due-b', 'due-c', 'due-d', 'due-e', 'due-f', 'due-g'].entries()) dueNote(name, `2021-0${7 - index}-01`)
+  dueNote('due-stale', '2019-01-01', 'stale')
+  dueNote('due-later', '2999-01-01')
+  const dueOut = cli('status').stdout
+  const listed = [...dueOut.matchAll(/^ {2}- (kb\/due-[a-z]+\.md) \(review_after (\d{4}-\d{2}-\d{2})\)$/gm)].map((match) => match[1])
+  check(JSON.stringify(listed) === JSON.stringify(['kb/due-g.md', 'kb/due-f.md', 'kb/due-e.md', 'kb/due-d.md', 'kb/due-c.md']), `status must list five review-due notes, oldest review_after first: ${JSON.stringify(listed)}`)
 } finally {
   fs.rmSync(temp, { recursive: true, force: true })
 }

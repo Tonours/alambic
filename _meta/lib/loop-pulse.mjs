@@ -223,6 +223,7 @@ function recordEvalFeedback(evalReport) {
   const file = path.join(stateDir(), 'feedback', 'eval-counts.json')
   ensureDir(path.dirname(file))
   const counts = readFeedbackCounts(file)
+  if (!counts.since) counts.since = new Date().toISOString().slice(0, 10)
   // One aggregate signal per pulse category outcome — no query text.
   if (evalReport.ok) counts.hit = (counts.hit || 0) + 1
   else counts.miss = (counts.miss || 0) + 1

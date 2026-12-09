@@ -913,6 +913,27 @@ function namedManifestsFor(vault, env) {
   return found
 }
 
+/**
+ * Install time (ms since epoch) of the earliest schedule recorded for this vault, or null when none is.
+ * Reads manifests only; it never asks the scheduler. Without a recorded install time the manifest file's mtime stands in.
+ */
+export function scheduleRecorded(vault, env = process.env) {
+  try {
+    const baseFile = resolvePaths(env).manifest
+    const base = readManifest(baseFile)
+    const found = [...(base && samePath(base.vault, vault) ? [{ manifest: base, file: baseFile }] : []), ...namedManifestsFor(vault, env).filter((entry) => entry.manifest).map((entry) => ({ manifest: entry.manifest, file: resolvePaths(env, entry.name).manifest }))]
+    const times = found.flatMap(({ manifest, file }) => {
+      const item = manifest.items.find((entry) => entry.kind === 'schedule')
+      if (!item) return []
+      const recorded = Date.parse(item.installed_at || manifest.installed_at)
+      return [Number.isFinite(recorded) ? recorded : fs.statSync(file).mtimeMs]
+    })
+    return times.length ? Math.min(...times) : null
+  } catch {
+    return null
+  }
+}
+
 function doctorOne(build, handle = null) {
   try {
     const context = build()

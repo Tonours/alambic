@@ -271,6 +271,35 @@ await test('tool errors keep their envelopes', async () => {
   assert.equal(session.exit.code, 0)
 })
 
+await test('vault_health reports nightly health only with an installed schedule', async () => {
+  const stateHome = path.join(temp, 'health-state')
+  const base = path.join(stateHome, 'alambic')
+  fs.mkdirSync(path.join(base, 'harvest'), { recursive: true })
+  const hour = 60 * 60 * 1000
+  const seed = (extra) => fs.writeFileSync(path.join(base, 'harvest/nightly-last.json'), JSON.stringify({ version: 1, started_at: new Date().toISOString(), result: 'ok', reason: null, last_success_at: new Date(Date.now() - hour).toISOString(), ...extra }))
+  const manifest = path.join(base, 'setup.json')
+  const health = async () => {
+    const session = open({ XDG_STATE_HOME: stateHome })
+    const reply = await session.call('vault_health')
+    await session.finish()
+    return reply.result.content[0].text
+  }
+  seed({ result: 'red', reason: 'red gates: validate' })
+  assert(!/nightly health/.test(await health()), 'no schedule, no report')
+  fs.writeFileSync(manifest, JSON.stringify({ version: 1, vault: root, items: [{ id: 'launchd:schedule', harnesses: ['launchd'], kind: 'schedule', type: 'file', target: path.join(temp, 'no-plist') }] }))
+  assert(/^nightly health: .*red gates: validate/m.test(await health()))
+  seed({ last_success_at: new Date(Date.now() - 40 * hour).toISOString() })
+  assert(/^nightly health: .*older than 36 h/m.test(await health()))
+  seed({})
+  assert(!/nightly health/.test(await health()), 'a fresh success is silent')
+  fs.rmSync(path.join(base, 'harvest/nightly-last.json'))
+  const past = (hours) => { const when = new Date(Date.now() - hours * hour); fs.utimesSync(manifest, when, when) }
+  past(37)
+  assert(/^nightly health: scheduled but no run recorded since/m.test(await health()))
+  past(1)
+  assert(!/nightly health/.test(await health()), 'a young schedule without a record is quiet')
+})
+
 const original = async () => {
   const { z } = await import('zod/v4')
   const query = z.string().trim().min(1).max(500)

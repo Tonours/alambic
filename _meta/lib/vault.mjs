@@ -1399,6 +1399,14 @@ function wikilinkNames(text) {
 // exact case-insensitive name lookup, not a search-normalized lookup.
 function wikilinkKey(name) { return String(name).toLowerCase() }
 
+export function reviewDueNotes(root, limit = 5) {
+  return buildManifest(root)
+    .filter((note) => !isIndexPath(note.path) && freshness(note).state === 'review-due')
+    .map((note) => ({ path: note.path, review_after: note.review_after }))
+    .sort((a, b) => String(a.review_after).localeCompare(String(b.review_after)) || a.path.localeCompare(b.path))
+    .slice(0, limit)
+}
+
 export function lintVault(root) {
   invalidateManifest(root)
   const validation = validateVault(root, { strict: true })
