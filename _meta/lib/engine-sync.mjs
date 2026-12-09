@@ -166,6 +166,67 @@ export const normalizeRemote = (value) => {
   return normalized.replace(/\/+$/, '').replace(/\.git$/, '')
 }
 
+const REDACT_LIMIT = 64 * 1024
+const SCHEME = /^[a-z][a-z0-9+.-]*$/i
+
+const stripUrlUserinfo = (token) => {
+  const at = token.lastIndexOf('@')
+  if (at < 0) return token
+  let from = token.indexOf('://')
+  while (from >= 0 && from < at) {
+    let start = from
+    while (start > 0 && /[a-z0-9+.-]/i.test(token[start - 1])) start -= 1
+    const colon = token.indexOf(':', from + 3)
+    const slash = token.indexOf('/', from + 3)
+    const slashed = slash >= 0 && slash < at
+    if (SCHEME.test(token.slice(start, from)) && (!slashed || (colon >= 0 && colon < slash))) return `${token.slice(0, from + 3)}${token.slice(at + 1)}`
+    from = token.indexOf('://', from + 3)
+  }
+  return token
+}
+
+const stripScpUserinfo = (token) => {
+  const lead = token.startsWith('(') ? 1 : 0
+  const colon = token.indexOf(':', lead)
+  const at = token.lastIndexOf('@')
+  if (colon <= lead || at < colon + 2) return token
+  const user = token.slice(lead, colon)
+  const secret = token.slice(colon + 1, at)
+  if (user.includes('/') || user.includes('@') || secret.includes('/')) return token
+  const rest = token.slice(at + 1)
+  const hostEnd = rest.indexOf(':')
+  if (hostEnd < 1 || /[/@]/.test(rest.slice(0, hostEnd))) return token
+  return token.slice(0, lead) + rest
+}
+
+/**
+ * Strips URL userinfo and scp-style `user:secret@` credentials from free text such as a git error.
+ * Linear in the input: only the last 64 KB is kept, whitespace and quotes split tokens, and each token is scanned a fixed number of times.
+ */
+export const redactCredentials = (text) => {
+  let value = String(text)
+  let prefix = ''
+  if (value.length > REDACT_LIMIT) {
+    value = value.slice(-REDACT_LIMIT)
+    const boundary = value.search(/[\s'"]/)
+    value = boundary < 0 ? '' : value.slice(boundary)
+    prefix = '[truncated] '
+  }
+  return prefix + value.split(/(\s+|['"])/).map((token, index) => {
+    if (index % 2 === 1 || !token.includes('@')) return token
+    const stripped = stripUrlUserinfo(token)
+    return stripped === token && !token.includes('://') ? stripScpUserinfo(token) : stripped
+  }).join('')
+}
+
+/** Redacts every string in a JSON-like value. */
+export const redactDeep = (value) => {
+  if (typeof value === 'string') return redactCredentials(value)
+  if (Array.isArray(value)) return value.map(redactDeep)
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactDeep(item)]))
+  return value
+}
+
 const sourceId = (source) => {
   let remote = ''
   try {

@@ -6,6 +6,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { alambicStateDir } from './state-dir.mjs'
+import { redactCredentials, redactDeep } from './engine-sync.mjs'
 
 export const STALE_MS = 36 * 60 * 60 * 1000
 export const ENGINE_DIRECTORY_HINT = 'see "Engine directory" in _meta/operations.md'
@@ -15,7 +16,7 @@ export const nightlyLastFile = (env = process.env) => path.join(alambicStateDir(
 export function readNightlyLast(env = process.env) {
   try {
     const record = JSON.parse(fs.readFileSync(nightlyLastFile(env), 'utf8'))
-    return record && typeof record === 'object' && !Array.isArray(record) ? record : null
+    return record && typeof record === 'object' && !Array.isArray(record) ? redactDeep(record) : null
   } catch {
     return null
   }
@@ -36,7 +37,7 @@ export function nextRecord(previous, { startedAt, report, locks, now = new Date(
     version: 1,
     started_at: startedAt,
     result: ok ? 'ok' : 'red',
-    reason: ok ? null : String(report?.reason || 'failed').slice(0, 300),
+    reason: ok ? null : redactCredentials(report?.reason || 'failed').slice(0, 300),
     commit: report?.commit ?? null,
     pushed: Boolean(report?.pushed),
     last_success_at: ok ? now.toISOString() : previous?.last_success_at ?? null,
@@ -56,7 +57,7 @@ export async function scheduleInstalled(root, env = process.env) {
 export function nightlyWarnings(record, { now = Date.now(), installedAt = now } = {}) {
   if (!record) return now - installedAt > STALE_MS ? [`scheduled but no run recorded since ${new Date(installedAt).toISOString().slice(0, 10)}`] : []
   const warnings = []
-  if (record.result === 'red') warnings.push(`the last nightly run was red${record.reason ? `: ${record.reason}` : ''} (started ${record.started_at})`)
+  if (record.result === 'red') warnings.push(`the last nightly run was red${record.reason ? `: ${redactCredentials(record.reason)}` : ''} (started ${record.started_at})`)
   const success = Date.parse(record.last_success_at)
   if (!Number.isFinite(success)) warnings.push('no nightly success is recorded')
   else if (now - success > STALE_MS) warnings.push(`the last nightly success is older than 36 h (${record.last_success_at})`)

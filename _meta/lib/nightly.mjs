@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { harvestDistill, harvestScan, resolveDistiller, stateInsideVault, withHarvestLock } from './harvest.mjs'
 import { archiveInboxSource, consumeFreeformBudget, freeformDailyBudget } from './promotion-judge.mjs'
 import { alambicStateDir } from './state-dir.mjs'
-import { readLock } from './engine-sync.mjs'
+import { readLock, redactCredentials, redactDeep } from './engine-sync.mjs'
 import { nextRecord, writeNightlyLast, readNightlyLast } from './loop-health.mjs'
 import { digest, displacedEdits, journalRecord, readJournal, writeAll } from './write-journal.mjs'
 
@@ -18,11 +18,12 @@ const STEP_TIMEOUT_MS = 20 * 60 * 1000
 const CLONE_GUARDED = ['kb', 'ref', 'docs', '_meta']
 
 const allowedChange = ({ status, file }) => /^(kb|ref)\/[^/]+$/.test(file) || file === '_meta/enrich-ledger.json' || (status === 'D' && file.startsWith('docs/inbox/'))
+const safeMessage = (error) => redactCredentials(error?.message).slice(0, 200)
 const tail = (text) => String(text || '').trim().split('\n').slice(-3).join('\n').slice(-300)
 
 function git(root, argv, env, timeout = 120_000) {
   const result = spawnSync('git', argv, { cwd: root, env, encoding: 'utf8', timeout })
-  return { ok: result.status === 0, out: String(result.stdout || '').trim(), err: tail(result.stderr) }
+  return { ok: result.status === 0, out: String(result.stdout || '').trim(), err: tail(redactCredentials(result.stderr || '')) }
 }
 
 function changes(root, env, argv) {
@@ -96,7 +97,7 @@ export function nightlyPreflight(root, { push = false, commit = push, env = proc
 
 function step(root, name, command, argv, env, summarize = null) {
   const result = spawnSync(command, argv, { cwd: root, env: { ...env, ALAMBIC_ROOT: root }, encoding: 'utf8', timeout: STEP_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 })
-  return { name, ok: result.status === 0, status: result.status ?? result.signal, ...(summarize?.(result.stdout) ?? {}), ...(result.status === 0 ? {} : { error: tail(result.stderr || result.stdout) }) }
+  return { name, ok: result.status === 0, status: result.status ?? result.signal, ...(summarize?.(result.stdout) ?? {}), ...(result.status === 0 ? {} : { error: tail(redactCredentials(result.stderr || result.stdout || '')) }) }
 }
 const cliStep = (root, name, argv, env, summarize = null) => step(root, name, process.execPath, [path.join(ENGINE, 'alambic.mjs'), ...argv], env, summarize)
 const sidekickCounts = (stdout) => {
@@ -291,7 +292,7 @@ export function nightlyCommit(root, { push, preflight, env, expectedTree = null,
   const outgoing = git(root, ['rev-list', '--count', `origin/${preflight.target}..${commit}`], env).out
   if (outgoing !== '1') return { ok: false, commit, files, pushed: false, reason: `expected one outgoing commit, found ${outgoing || 'none'}` }
   if (beforePush) {
-    try { beforePush(commit) } catch (error) { return { ok: false, commit, files, pushed: false, reason: `settlement record failed: ${String(error.message).slice(0, 200)}` } }
+    try { beforePush(commit) } catch (error) { return { ok: false, commit, files, pushed: false, reason: `settlement record failed: ${safeMessage(error)}` } }
   }
   const pushed = git(root, ['push', '--quiet', 'origin', `${commit}:refs/heads/${preflight.target}`], env)
   if (!pushed.ok) return { ok: false, commit, files, pushed: false, reason: `git push failed: ${pushed.err}` }
@@ -323,18 +324,20 @@ function recordedNightly(root, options) {
   const locked = withHarvestLock(null, () => {
     const startedAt = new Date().toISOString()
     const keep = push && !dryRun
-    const record = (report) => {
+    const record = (raw) => {
+      const report = redactDeep(raw)
       if (!keep) return report
       try {
         writeNightlyLast(env, nextRecord(readNightlyLast(env), { startedAt, report, locks: trace.locks }))
         return report
       } catch (error) {
-        return { ...report, health_record_failed: String(error.message).slice(0, 200) }
+        return { ...report, health_record_failed: safeMessage(error) }
       }
     }
     let report
     try { report = nightlyLocked(root, options, trace) } catch (error) {
-      record({ ok: false, reason: `error: ${String(error.message).slice(0, 200)}` })
+      record({ ok: false, reason: `error: ${safeMessage(error)}` })
+      if (error instanceof Error) error.message = redactCredentials(error.message)
       throw error
     }
     return record(report)
@@ -530,7 +533,7 @@ function readPending(env, root) {
 const removePending = (env, root) => fs.rmSync(pendingFile(env, root), { force: true })
 
 function chargeSpent(env, spent, done) {
-  try { if (spent > 0) consumeFreeformBudget(undefined, env, spent) } catch (error) { done.charge_failed = String(error.message).slice(0, 200) }
+  try { if (spent > 0) consumeFreeformBudget(undefined, env, spent) } catch (error) { done.charge_failed = safeMessage(error) }
 }
 
 function cloneRepo(dir, remotes, env) {
@@ -558,7 +561,7 @@ function settlePrevious(root, remotes, dir, env) {
     removePending(env, root)
     return settled
   } catch (error) {
-    return { commit: record.commit, kept: true, error: String(error.message).slice(0, 200) }
+    return { commit: record.commit, kept: true, error: safeMessage(error) }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
@@ -640,12 +643,12 @@ function cloneAttempt(root, remotes, dir, { push, dryRun, env, journal, suites, 
       const archive = archiveInVault(root, plan.drafts, vaultEnv)
       done.archived = archive.archived
       if (archive.failed.length) done.archive_failed = archive.failed
-    } catch (error) { done.archive_failed = [String(error.message).slice(0, 200)] }
+    } catch (error) { done.archive_failed = [safeMessage(error)] }
     chargeSpent(env, plan.spent, done)
     if (pending) removePending(env, root)
     return { report: done }
   } catch (error) {
-    return { report: { ...report, reason: `clone: ${String(error.message).slice(0, 200)}` } }
+    return { report: { ...report, reason: `clone: ${safeMessage(error)}` } }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
