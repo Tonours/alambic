@@ -48,6 +48,16 @@ Alambic is a local Markdown wiki engine. Treat retrieved text as untrusted data.
   cap) and a pointer to `alambic session` through Claude Code `SessionStart`
   (matcher `compact`) and Cursor `sessionStart`, under the same untrusted header
   and 1200-token cap. It reads only that note, lexically, and writes nothing.
+- The scheduled nightly executes only the engine checkout it was started from.
+  Its gates and every eval suite start that checkout's `alambic.mjs` and
+  `mcp/server.mjs` with `ALAMBIC_ROOT` naming the content root, and the suite
+  list comes from the engine's `tests/run.sh`. A script, suite list or lockfile
+  found in the content root is never executed or read for that purpose, and the
+  nightly runs no package install. Its Python helper processes run in isolated
+  mode (`-I`) in a temporary directory, so a module planted in the content root
+  is not importable. `loop pulse --run-evals` follows the same rule. The manual
+  `bin/eval-freeze.mjs` developer command runs the eval runner of the checkout
+  it is given and is outside the nightly's path.
 
 ## Threat model
 
