@@ -24,6 +24,7 @@ import {
   listStagedMarkdown,
   queryVault,
   retrievalHealth,
+  reviewDueNotes,
   routeVaultKnowledge,
   scanUnsafe,
   validateVault,
@@ -315,6 +316,8 @@ try {
     const inbox = inboxHygiene(ROOT)
     const { engineStatus } = await import('./lib/engine-sync.mjs')
     const engine = engineStatus(ROOT)
+    const { loopHealth } = await import('./lib/loop-health.mjs')
+    const nightly = await loopHealth(ROOT)
     const report = {
       ok: validation.ok && sources.ok && obsidian.ok,
       root: ROOT,
@@ -325,6 +328,7 @@ try {
       inbox,
       setup,
       engine,
+      nightly: { warnings: nightly.warnings, engine_behind: nightly.engine_behind },
     }
     if (json) output(report, true)
     else {
@@ -343,6 +347,8 @@ try {
       lines.push(...setup.warnings.map((warning) => `  - warning: ${warning}`))
       lines.push(`engine: ${engine.locked ? (engine.drifted.length ? 'drifted from lock' : `locked, ${engine.files} files`) : 'not locked'}`)
       lines.push(...engine.drifted.map((entry) => `  - warning: engine file drifted from lock: ${entry}`))
+      lines.push(...nightly.warnings.map((warning) => `  - warning: nightly health: ${warning}`))
+      if (nightly.engine_behind) lines.push(`  - warning: ${nightly.engine_behind}`)
       output(lines.join('\n'))
     }
     if (!report.ok) process.exitCode = 1
@@ -481,6 +487,7 @@ try {
     const file = path.join(dir, 'feedback', human ? 'counts.json' : 'agent-counts.json')
     const counts = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { version: 1, hit: 0, miss: 0, stale: 0, wrong: 0 }
     counts[status] += 1
+    if (!counts.since) counts.since = new Date().toISOString().slice(0, 10)
     counts.updated_at = new Date().toISOString()
     atomicJson(file, counts)
     output(`feedback: ${status} (${human ? 'human' : 'agent'} counter: ${path.basename(file)})`)
@@ -523,6 +530,7 @@ try {
     if (!report.ok) process.exitCode = 1
   } else if (command === 'status' || command === 'loop') {
     const { loadLatestPulse, pulseFreshness, readFeedbackCounts, runLivingLoopPulse, sumFeedback } = await import('./lib/loop-pulse.mjs')
+    const sinceText = (counts) => (counts.since ? ` since ${counts.since} on this machine` : '')
     const json = has('--json')
     // CI / automated hygiene pulse (never fabricates human reviews or human feedback).
     const ci = has('--ci')
@@ -590,6 +598,9 @@ try {
         applyUnlock = /apply-auto unlock:\s*\*\*YES\*\*/i.test(fs.readFileSync(currentWork, 'utf8'))
       }
       const staged = listStagedMarkdown(ROOT)
+      const { loopHealth } = await import('./lib/loop-health.mjs')
+      const nightly = await loopHealth(ROOT)
+      const reviewDue = reviewDueNotes(ROOT, 5)
       const latest = loadLatestPulse(ROOT)
       const freshness = latest?.pulse ? pulseFreshness(latest.pulse) : { fresh: false, age_ms: null }
       const report = {
@@ -617,6 +628,8 @@ try {
           last_pulse: latest ? { source: latest.source, generated_at: latest.pulse.generated_at, hygiene_ready: latest.pulse.checklist?.hygiene_ready ?? null, fresh: freshness.fresh } : null,
         },
         inbox_staged: staged.length,
+        nightly: { warnings: nightly.warnings, engine_behind: nightly.engine_behind, last: nightly.record },
+        review_due: reviewDue,
         next_actions: [
           pending.length ? `Review ${pending.length} shadow proposal(s) with: _meta/alambic review --proposal FILE --decision accept|reject --reason "…"` : 'No pending shadow proposals — run: _meta/alambic loop --ci',
           'Before non-trivial work: _meta/alambic context --max-tokens 2500 "<question>"',
@@ -657,13 +670,16 @@ try {
           `validation: ${report.validation.ok ? 'ok' : 'FAILED'} (notes=${report.validation.notes})`,
           `retrieval: ${report.retrieval.backend} / ${report.retrieval.retrieval_mode} (files=${report.retrieval.files})`,
           `reviews: ${report.living_loop.reviews}  pending: ${report.living_loop.pending_reviews}  proposals: ${report.living_loop.proposals}`,
-          `human feedback: total=${report.living_loop.feedback_total} hit=${feedback.hit || 0} miss=${feedback.miss || 0} stale=${feedback.stale || 0} wrong=${feedback.wrong || 0}`,
-          `eval feedback: total=${evalFeedbackTotal} (does not count toward apply gate)`,
-          `agent feedback: total=${agentFeedbackTotal} (does not count toward apply gate)`,
+          `human feedback: total=${report.living_loop.feedback_total} hit=${feedback.hit || 0} miss=${feedback.miss || 0} stale=${feedback.stale || 0} wrong=${feedback.wrong || 0}${sinceText(feedback)}`,
+          `eval feedback: total=${evalFeedbackTotal} (does not count toward apply gate)${sinceText(evalFeedback)}`,
+          `agent feedback: total=${agentFeedbackTotal} (does not count toward apply gate)${sinceText(agentFeedback)}`,
           `last pulse: ${report.living_loop.last_pulse ? `${report.living_loop.last_pulse.generated_at} fresh=${report.living_loop.last_pulse.fresh}` : 'none — run loop --ci'}`,
           `apply: Class A local nightly / Class B ${applyUnlock ? 'unlocked' : 'disabled'} (unlock=${applyUnlock ? 'YES' : 'NO'})`,
           `inbox staged md: ${report.inbox_staged}`,
         ]
+        lines.push(...nightly.warnings.map((warning) => `nightly health: ${warning}`))
+        if (nightly.engine_behind) lines.push(nightly.engine_behind)
+        if (reviewDue.length) lines.push('review due (oldest first):', ...reviewDue.map((note) => `  - ${note.path} (review_after ${note.review_after})`))
         if (report.lint) {
           lines.push(`lint: ${report.lint.ok ? 'ok' : 'review'} orphans=${report.lint.orphans} review_due=${report.lint.review_due} conflicts=${report.lint.semantic_conflicts}`)
         }

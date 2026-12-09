@@ -123,7 +123,8 @@ const tools = [
     async handler() {
       try {
         const { retrievalHealth, typesafeHealth } = await lib()
-        return text(renderHealth({ ...retrievalHealth(ROOT), typesafe: await typesafeHealth() }))
+        const { loopHealth } = await import('../lib/loop-health.mjs')
+        return text(renderHealth({ ...retrievalHealth(ROOT), typesafe: await typesafeHealth(), nightly: (await loopHealth(ROOT)).warnings }))
       } catch (error) {
         return failure(error)
       }

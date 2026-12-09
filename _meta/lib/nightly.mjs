@@ -6,9 +6,12 @@ import { fileURLToPath } from 'node:url'
 import { harvestDistill, harvestScan, resolveDistiller, stateInsideVault, withHarvestLock } from './harvest.mjs'
 import { archiveInboxSource, consumeFreeformBudget, freeformDailyBudget } from './promotion-judge.mjs'
 import { alambicStateDir } from './state-dir.mjs'
+import { readLock } from './engine-sync.mjs'
+import { nextRecord, writeNightlyLast, readNightlyLast } from './loop-health.mjs'
 import { digest, displacedEdits, journalRecord, readJournal, writeAll } from './write-journal.mjs'
 
 const ENGINE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const ENGINE_ROOT = path.resolve(ENGINE, '..')
 const COMMIT_PATHS = ['kb', 'ref', '_meta/enrich-ledger.json']
 const COMMIT_MESSAGE = 'chore(sidekick): nightly heals'
 const STEP_TIMEOUT_MS = 20 * 60 * 1000
@@ -288,34 +291,61 @@ export function nightlyCommit(root, { push, preflight, env, expectedTree = null,
   return { ok: true, commit, files, pushed: true }
 }
 
-export function runNightly(root, { push = false, dryRun = false, clone = false, env: baseEnv = process.env, distiller = null, suites = null, afterPush = null } = {}) {
+export function runNightly(root, { push = false, dryRun = false, clone = false, env: baseEnv = process.env, distiller = null, suites = null, afterPush = null, engineRoot = ENGINE_ROOT } = {}) {
   if (clone && !push && !dryRun) return { ok: false, dry_run: dryRun, push, leak_patterns: null, steps: [], reason: 'preflight: --clone needs --push or --dry-run' }
   if (stateInsideVault(root)) return { ok: false, dry_run: dryRun, push, ...(clone ? { leak_patterns: null } : {}), steps: [], reason: 'preflight: alambic state dir is inside the vault' }
   const journalDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alambic-journal-'))
   const journal = path.join(journalDir, 'writes.jsonl')
   const env = { ...baseEnv, ALAMBIC_WRITE_JOURNAL: journal }
   try {
-    return nightlyLocked(root, { push, dryRun, clone, env, distiller, journal, suites, afterPush })
+    return recordedNightly(root, { push, dryRun, clone, env, distiller, journal, suites, afterPush, engineRoot })
   } finally {
     fs.rmSync(journalDir, { recursive: true, force: true })
   }
 }
 
-function nightlyLocked(root, { push, dryRun, clone, env, distiller, journal, suites, afterPush }) {
+function lockCommit(dir) {
+  try { return readLock(dir)?.commit ?? null } catch { return undefined }
+}
+
+/** Runs one nightly under the harvest lock. A pushed run that holds the lock leaves its health record before it releases the lock. */
+function recordedNightly(root, options) {
+  const { push, dryRun, env, engineRoot } = options
+  const trace = { locks: null, engineRoot }
   const locked = withHarvestLock(null, () => {
-    if (clone) return runClone(root, { push, dryRun, env, distiller, journal, suites, afterPush })
-    const report = { ok: false, dry_run: dryRun, push, steps: [] }
-    const preflight = nightlyPreflight(root, { push: push && !dryRun, commit: !dryRun, env })
-    report.preflight = preflight
-    if (!preflight.ok) return { ...report, reason: `preflight: ${preflight.reason}` }
-    const displaced = gitPath(root, env, 'alambic-displaced')
-    if (!displaced) return { ...report, reason: 'preflight: git rev-parse failed' }
-    const kept = displacedEdits(displaced)
-    if (kept.length) return { ...report, reason: 'preflight: concurrent edits preserved by an earlier run, resolve and delete them', paths: kept.slice(0, 20) }
-    if (preflight.resumed && !seedJournal(root, env, journal, preflight.head, preflight.resumed)) return { ...report, reason: 'preflight: git diff failed' }
-    return runSteps(root, { push, dryRun, env, distiller, journal, report, preflight, suites })
+    const startedAt = new Date().toISOString()
+    const keep = push && !dryRun
+    const record = (report) => {
+      if (!keep) return report
+      try {
+        writeNightlyLast(env, nextRecord(readNightlyLast(env), { startedAt, report, locks: trace.locks }))
+        return report
+      } catch (error) {
+        return { ...report, health_record_failed: String(error.message).slice(0, 200) }
+      }
+    }
+    let report
+    try { report = nightlyLocked(root, options, trace) } catch (error) {
+      record({ ok: false, reason: `error: ${String(error.message).slice(0, 200)}` })
+      throw error
+    }
+    return record(report)
   })
-  return locked.locked ? { ok: false, locked: true, ...(clone ? { leak_patterns: null } : {}), reason: 'another harvest or nightly run holds the lock' } : locked
+  return locked.locked ? { ok: false, locked: true, ...(options.clone ? { leak_patterns: null } : {}), reason: 'another harvest or nightly run holds the lock' } : locked
+}
+
+function nightlyLocked(root, { push, dryRun, clone, env, distiller, journal, suites, afterPush }, trace) {
+  if (clone) return runClone(root, { push, dryRun, env, distiller, journal, suites, afterPush, trace })
+  const report = { ok: false, dry_run: dryRun, push, steps: [] }
+  const preflight = nightlyPreflight(root, { push: push && !dryRun, commit: !dryRun, env })
+  report.preflight = preflight
+  if (!preflight.ok) return { ...report, reason: `preflight: ${preflight.reason}` }
+  const displaced = gitPath(root, env, 'alambic-displaced')
+  if (!displaced) return { ...report, reason: 'preflight: git rev-parse failed' }
+  const kept = displacedEdits(displaced)
+  if (kept.length) return { ...report, reason: 'preflight: concurrent edits preserved by an earlier run, resolve and delete them', paths: kept.slice(0, 20) }
+  if (preflight.resumed && !seedJournal(root, env, journal, preflight.head, preflight.resumed)) return { ...report, reason: 'preflight: git diff failed' }
+  return runSteps(root, { push, dryRun, env, distiller, journal, report, preflight, suites })
 }
 
 /**
@@ -550,11 +580,12 @@ function readBudgetCopy(file) {
   } catch { return { date: null, count: 0 } }
 }
 
-function cloneAttempt(root, remotes, dir, { push, dryRun, env, journal, suites, harvested, host, afterPush }) {
+function cloneAttempt(root, remotes, dir, { push, dryRun, env, journal, suites, harvested, host, afterPush, trace }) {
   const report = { ok: false, dry_run: dryRun, push, clone: true, leak_patterns: host.patterns ? 'host' : 'none', steps: [...harvested] }
   try {
     const cloned = cloneRepo(dir, remotes, env)
     if (!cloned.ok) return { report: { ...report, reason: `clone failed: ${cloned.err}` } }
+    trace.locks = { engine: lockCommit(trace.engineRoot), vault: lockCommit(dir) }
     const unsafe = unsafeClone(dir, env)
     if (unsafe) return { report: { ...report, reason: unsafe } }
     const copied = copySessionDrafts(root, dir)
@@ -619,7 +650,7 @@ function originRemotes(root, env) {
   return url ? { url, pushUrls: read('remote.origin.pushurl').map(local) } : null
 }
 
-function runClone(root, { push, dryRun, env: baseEnv, distiller, journal, suites, afterPush }) {
+function runClone(root, { push, dryRun, env: baseEnv, distiller, journal, suites, afterPush, trace }) {
   const report = { ok: false, dry_run: dryRun, push, clone: true, leak_patterns: null, steps: [] }
   const dir = cloneDir(baseEnv)
   fs.rmSync(dir, { recursive: true, force: true })
@@ -636,7 +667,7 @@ function runClone(root, { push, dryRun, env: baseEnv, distiller, journal, suites
   if (settledPrevious?.kept) return { ...report, reason: 'pending publication not settled', settled_previous: settledPrevious }
   const withSettled = (out) => (settledPrevious ? { ...out, settled_previous: settledPrevious } : out)
   harvestSteps(root, { dryRun, env, distiller, report })
-  const attempt = () => cloneAttempt(root, remotes, dir, { push, dryRun, env, journal, suites, harvested: report.steps, host: hostLeakFiles(root, patterns, env), afterPush })
+  const attempt = () => cloneAttempt(root, remotes, dir, { push, dryRun, env, journal, suites, harvested: report.steps, host: hostLeakFiles(root, patterns, env), afterPush, trace })
   const first = attempt()
   if (!first.race) return withSettled(first.report)
   const second = attempt()
