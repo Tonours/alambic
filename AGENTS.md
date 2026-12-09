@@ -15,7 +15,7 @@
 - After a retrieval, record `_meta/alambic feedback --status hit|miss|stale|wrong`.
   Without a terminal on stdin it is counted as agent feedback, never human.
 - Automated `kb/` writes belong to the local nightly (`alambic nightly --push`,
-  scheduled by `alambic setup --schedule`), which runs the sidekick with
+  scheduled by `alambic setup --schedule [--nightly-clone]`, one per machine), which runs the sidekick with
   `--apply-all`. A manual `sidekick run` defaults to dry-run, and the GitHub
   sidekick workflow is a manual one-off heal. `apply-auto unlock` in
   `ref/current-work.md` only changes the `status`, `loop` and pulse labels; it

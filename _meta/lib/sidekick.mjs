@@ -456,6 +456,6 @@ function buildSidekickNext(actions, quarantined, validationOk, applyFreeform) {
   if (!applyFreeform) {
     next.push('Freeform promote available: sidekick run --apply-freeform (or --apply-all), budget ≤3/day')
   }
-  next.push('Writer: local alambic nightly LaunchAgent (setup --schedule); other machines stay dry-run')
+  next.push('Writer: local alambic nightly job per machine (setup --schedule --nightly-clone)')
   return next
 }

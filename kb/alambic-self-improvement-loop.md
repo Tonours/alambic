@@ -3,7 +3,7 @@ type: finding
 status: verified
 summary: "Closed self-improvement loop for alambic: harness miss → inbox or shadow proposal → oracle or human review → promote/update durable note → executable check → aggregate feedback; never silent auto-apply."
 created: 2026-09-23
-updated: 2026-10-07
+updated: 2026-12-09
 verified_at: 2026-09-24
 confidence: high
 sources:
@@ -73,9 +73,9 @@ Optional Jev (TypeSafe) judgments only rerank or dedupe when
 | Eval feedback | optional | aggregate `feedback` counts | No |
 
 - Arbitrary `distill --apply` stays off until the [[shadow-apply-gate]] unlock.
-- `alambic nightly --push`, scheduled by `setup --schedule` on the machine that
-  owns the vault, is the only kb writer; see
-  [[adr-alambic-local-session-harvest]]. Other machines stay on dry-run.
+- `alambic nightly --push`, scheduled by `setup --schedule --nightly-clone`, runs
+  on each machine that holds sessions, in its own slot; see
+  [[adr-alambic-local-session-harvest]].
 
 ## Agent checklist
 

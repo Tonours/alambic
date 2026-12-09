@@ -201,7 +201,7 @@ every drifted locked file and never fails on it.
 
 | Run | Where | When | Writes to `kb/` |
 | --- | --- | --- | --- |
-| `nightly --push` | LaunchAgent (macOS) or systemd user timer (Linux) on the vault owner's machine | daily, 05:15 by default | yes, the only scheduled writer |
+| `nightly --push` | LaunchAgent (macOS) or systemd user timer (Linux) on each machine that holds agent sessions | daily, one slot per machine (05:15 by default) | yes, the only scheduled writer on that machine |
 | harvest hook | Claude `SessionEnd` hook | at each session end | no, queues the ended session for a scored scan |
 | `loop --ci` / CI workflow | GitHub Actions | on push and PR | no, hygiene checks only |
 | `alambic-sidekick-daily.yml` | GitHub Actions, manual dispatch | on demand | yes, one-off fallback heal |
@@ -213,9 +213,12 @@ More in `kb/alambic-self-improvement-loop.md`,
 
 ## Nightly, the scheduled writer
 
-`alambic nightly --push` runs on the machine that owns the vault, from a
-LaunchAgent (macOS) or a systemd user timer (Linux) that `setup --schedule`
-installs. Other machines stay on dry-run and pull.
+`alambic nightly --push` runs on every machine that holds agent sessions, each
+from its own LaunchAgent (macOS) or systemd user timer (Linux) that
+`setup --schedule` installs. Give each machine its own slot so two runs never
+push at the same minute; a push that loses the race to another machine is
+rejected and retried, never forced. A machine without sessions stays on dry-run
+and pulls.
 
 ```bash
 _meta/alambic setup --yes --name work --schedule 05:15 --harvest-hook
@@ -237,6 +240,12 @@ shell with the same value.
 `setup --uninstall --yes` disables the timer, clears its persistent stamp with
 `systemctl clean --what=state` (so a reinstall does not fire at once), removes
 both files and reloads systemd.
+
+`setup --schedule [HH:MM] --nightly-clone` adds `--clone` to that command on
+both backends (`nightly --push --clone --json`), records it in the setup
+manifest, and `setup --status` marks the schedule items `[nightly --clone]`.
+Without the flag the generated files are unchanged. The flag needs
+`--schedule`. See [Publishing from a per-run clone](#publishing-from-a-per-run-clone).
 
 A green dry-run does not guarantee the next push. It skips enrich, never
 applies sidekick writes, and checks the live checkout instead of an exported
@@ -317,7 +326,57 @@ reports `leak_patterns: none`, and `ALAMBIC_LEAK_REQUIRED=true` still fails it.
 
 The vault's tracked files, index and `HEAD` are never written, and no commit is
 recorded for a later resume. Other untracked inbox files are not published.
-Without `--clone` nothing changes.
+Without `--clone` nothing changes. Engine code runs only from the engine
+directory the job was started from, never from the clone or the remote, so a
+change pushed to the vault cannot alter what the scheduled job executes.
+
+### Engine directory
+
+Each host keeps a detached engine checkout under its data dir, for example
+`<data>/alambic-<name>/engine-<short-sha>` with `<data>` being
+`${XDG_DATA_HOME:-$HOME/.local/share}`. Create it once: clone the engine
+repository, `git checkout --detach <commit>`, `npm ci`. Nothing modifies it
+afterwards. To update, create a new directory at a new commit the same way,
+then run `setup` again from the new directory, repeating the original flags
+including `--schedule <slot> --nightly-clone`, so the unit or plist, the shim,
+the harvest hook and any MCP entry point at it. Without `--nightly-clone` the
+schedule is rewritten as plain `nightly --push`; setup prints a warning when a
+re-run switches the mode. Until that re-run, `setup --status` shows the
+existing items as `outdated`. Delete the old directory once it shows no
+`outdated` or `drifted` item.
+
+### Second machine
+
+Per host, with `<engine>` the engine directory above and `<state>` the
+setup's state dir:
+
+1. Capture `_meta/alambic setup --status --name <name> --json` and note any MCP
+   entry (scope and project) and the current schedule items.
+2. Create `<engine>` (see Engine directory).
+3. Write `<state>/harvest/exclude` with the working directories this host must
+   not harvest (see [Session harvest and review](#session-harvest-and-review)). Confirm them with the vault
+   owner; an empty file means none are excluded, and that should be explicit.
+4. From `<engine>`, run
+   `_meta/alambic setup --yes --name <name> --vault ~/vault --harvest-hook`,
+   adding `--mcp` with the `--mcp-scope` and `--mcp-project` from the capture
+   wherever it listed an MCP entry. No schedule yet. `setup --status` must
+   show no `outdated` or `drifted` item, and the shim and MCP command must
+   point under `<engine>`. Items of an earlier install show `outdated` until
+   this run rewrites them; on a first install there are none.
+5. Run `<handle> nightly --dry-run --clone --json`: `ok` must be `true`. Note
+   the sessions it would queue, the entries already queued (`harvest status`)
+   and the excluded counts. Distill takes a few entries per run, so a long
+   queue drains over several nights.
+6. Run the same setup with `--schedule <slot> --nightly-clone`, with a slot
+   no other machine uses. Repeat `--schedule <slot> --nightly-clone` on every
+   later re-run (for example from a new engine directory).
+7. Start the job once (`systemctl --user start <handle>-nightly.service`, or
+   `launchctl kickstart gui/$UID/dev.alambic.<handle>.nightly`), then check
+   `<handle> status`, `setup --status --name <name>`, the unit's command line
+   and `git -C <engine> status` (clean, detached HEAD).
+
+To roll a host back, run `setup --uninstall --yes --name <name>` from its
+engine directory, re-run the captured setup, and delete the engine directory.
 
 ### Your edits are never overwritten
 
@@ -341,11 +400,12 @@ run cancels the commit.
 
 ### Secrets and platform
 
-The plist holds paths, never secrets. Export `TYPESAFE_API_KEY` from
-`~/.zprofile`: the agent runs through `zsh -lc`, which reads the login profile
-and skips `~/.zshrc`. Without the key in that env, enrich reports skipped and
-dedupe stays lexical. macOS only; the `alambic-sidekick-daily.yml` workflow
-stays for manual dispatch. `ALAMBIC_YOUTUBE_*` secrets feed attention collect.
+The plist and the systemd unit hold paths, never secrets. Export
+`TYPESAFE_API_KEY` from the login profile: the job runs through a login shell
+(`zsh -lc` on macOS, `$SHELL -lc` on Linux), which reads the login profile and
+skips interactive-only files such as `~/.zshrc`. Without the key in that env,
+enrich reports skipped and dedupe stays lexical. The
+`alambic-sidekick-daily.yml` workflow stays for manual dispatch. `ALAMBIC_YOUTUBE_*` secrets feed attention collect.
 
 ### Is it running
 
@@ -353,7 +413,10 @@ stays for manual dispatch. `ALAMBIC_YOUTUBE_*` secrets feed attention collect.
 _meta/alambic setup --status --name work                        # schedule item installed and loaded
 launchctl print gui/$UID/dev.alambic.alambic-work.nightly       # macOS agent state
 alambic-work harvest status                                     # queue moving, reviews accepted
-tail -n 40 ~/Library/Logs/alambic-work.nightly.log              # last run output
+tail -n 40 ~/Library/Logs/alambic-work.nightly.log              # last run output (macOS)
+systemctl --user list-timers                                    # Linux: timer scheduled
+systemctl --user status alambic-work-nightly.service            # Linux: last run state
+journalctl --user -u alambic-work-nightly                       # Linux: last run output
 ```
 
 When a run wrote files and a gate turned red, the tree stays dirty and the

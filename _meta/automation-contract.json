@@ -4,7 +4,7 @@
     "kind": "local-launchd",
     "id": "alambic-nightly",
     "command": "alambic nightly --push",
-    "installer": "alambic setup --schedule [HH:MM]",
+    "installer": "alambic setup --schedule [HH:MM] [--nightly-clone]",
     "label": "dev.alambic.<handle>.nightly",
     "default_time": "05:15",
     "mode": "apply-all",
@@ -18,7 +18,7 @@
     ],
     "manual_fallback": ".github/workflows/alambic-sidekick-daily.yml",
     "laptop_default": "dry-run",
-    "note": "Single kb writer per vault: the machine that holds the sessions. Other machines git pull. Session notes need a human review receipt before they reach kb/."
+    "note": "One kb writer per machine that holds sessions, each in its own slot, publishing with nightly --push --clone from a per-run clone. Session notes need a human review receipt before they reach kb/."
   },
   "non_writers": [
     {

@@ -1,9 +1,9 @@
 ---
 type: adr
 status: accepted
-summary: "Agent sessions feed each vault from the machine that owns it: a local nightly LaunchAgent harvests, distills and heals, and session drafts reach kb only with a human accept receipt."
+summary: "Agent sessions feed each vault from every machine that holds them: a local nightly job per machine harvests, distills and heals, and session drafts reach kb only with a human accept receipt."
 created: 2026-09-24
-updated: 2026-09-24
+updated: 2026-12-09
 sources:
   - "_meta/lib/harvest.mjs"
   - "_meta/lib/nightly.mjs"
@@ -21,7 +21,7 @@ aliases:
   - récolte des sessions
 claims:
   - "alambic session harvest | kb gate | human accept receipt bound to sha256 | session-origin drafts"
-  - "alambic nightly | scheduler | local LaunchAgent per vault owner | not GitHub Actions"
+  - "alambic nightly | scheduler | local scheduled job per machine | not GitHub Actions"
 ---
 
 # ADR: local session harvest and nightly run
@@ -44,7 +44,7 @@ sources as inspectable, so a session-derived inbox note would have auto-applied.
   its current sha256; the judge, the post-Jev re-gate and the promote step each
   check it. A note whose title and body are already in the update target is a
   NOOP.
-- `nightly --push` runs on the vault owner's machine from a LaunchAgent that
+- `nightly --push` runs on the machine that holds the sessions, from a LaunchAgent or systemd timer that
   `setup --schedule` installs. It commits only top-level `kb/` and `ref/` files,
   the enrich ledger and inbox deletions, and only content its own steps wrote,
   then pushes that one commit SHA with every gate green. Secrets stay in the login
@@ -133,6 +133,15 @@ sources as inspectable, so a session-derived inbox note would have auto-applied.
   then refuses the next nightly preflight.
 - Nightly also commits deletions under `docs/inbox/`, so a tracked inbox note
   archived by promotion or NOOP leaves a clean tree.
+
+## Amendment 2026-12-09: one writer per machine
+
+The single-writer rule was per vault. It is now per machine: every machine that
+holds sessions runs its own scheduled nightly in its own time slot, and
+`setup --schedule --nightly-clone` makes the job publish with `nightly --push
+--clone` from a per-run clone. The scheduled job executes only the detached
+engine checkout it was started from. See `_meta/operations.md` (Per-run clone,
+Engine directory, Second machine).
 
 ## Related
 
