@@ -505,6 +505,99 @@ try {
     const ocMissing = harvestLib.harvestScan(vault, { harnesses: ['opencode'], session: 'opencode:ses_missing', stateDir: path.join(temp, 'opencode-missing-state'), env: ocEnv })
     assert.equal(ocMissing.ok, false)
     assert.equal(ocMissing.error, 'opencode session not found')
+
+    const v2Sql = (value) => `'${String(value).replace(/'/g, "''")}'`
+    const v2Schema = [
+      'CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, slug TEXT NOT NULL, directory TEXT NOT NULL, version TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);',
+      'CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);',
+      'CREATE TABLE session_part (message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL, type TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (message_id, ordinal));',
+    ]
+    const v2Session = (id, directory, at) => [
+      `INSERT INTO session_v2 VALUES (${v2Sql(id)}, 'prj', 'slug', ${v2Sql(directory)}, '2.4.0', ${at}, ${at});`,
+      `INSERT INTO session_message VALUES ('${id}-m1', ${v2Sql(id)}, 'user', 1, ${at + 1}, ${at + 1}, ${v2Sql(JSON.stringify({ text: rich, files: [] }))});`,
+      `INSERT INTO session_message VALUES ('${id}-m2', ${v2Sql(id)}, 'assistant', 2, ${at + 2}, ${at + 2}, ${v2Sql(JSON.stringify({ content: [] }))});`,
+      `INSERT INTO session_part VALUES ('${id}-m2', ${v2Sql(id)}, 0, 'reasoning', ${at + 2}, ${at + 2}, ${v2Sql(JSON.stringify({ type: 'reasoning', text: 'hidden thoughts' }))});`,
+      `INSERT INTO session_part VALUES ('${id}-m2', ${v2Sql(id)}, 1, 'text', ${at + 3}, ${at + 3}, ${v2Sql(JSON.stringify({ type: 'text', text: richer }))});`,
+      `INSERT INTO session_message VALUES ('${id}-m3', ${v2Sql(id)}, 'idle', 3, ${at + 4}, ${at + 4}, '{}');`,
+    ]
+    const v2Case = (name, statements) => {
+      const dir = path.join(temp, `oc-v2-${name}`)
+      fs.mkdirSync(dir, { recursive: true })
+      const built2 = spawnSync('sqlite3', [path.join(dir, 'opencode.db')], { encoding: 'utf8', input: statements.join('\n') })
+      assert.equal(built2.status, 0, built2.stderr)
+      return { dir, db: path.join(dir, 'opencode.db'), env: { ...env, OPENCODE_DATA_DIR: dir } }
+    }
+    const v2Scan = (fixture, name) => {
+      const stateDir = path.join(temp, `oc-v2-state-${name}`)
+      const report = harvestLib.harvestScan(vault, { harnesses: ['opencode'], stateDir, env: fixture.env })
+      return { report, queue: report.queued.map((item) => JSON.parse(fs.readFileSync(path.join(stateDir, 'harvest/queue', item.name), 'utf8'))) }
+    }
+
+    const onlyV2 = v2Case('only', [...v2Schema, ...v2Session('ses_v2a', '/a/work', ocThen), ...v2Session('ses_v2b', '/a/other', ocThen - 1000)])
+    assert.deepEqual(harvestLib.listOpencodeSessions(onlyV2.env).map((item) => [item.id, item.cwd]).sort(), [['ses_v2a', '/a/work'], ['ses_v2b', '/a/other']])
+    const v2Parsed = harvestLib.readOpencodeSession(onlyV2.db, 'ses_v2a', onlyV2.env)
+    assert.equal(v2Parsed.cwd, '/a/work')
+    assert.deepEqual(v2Parsed.messages.map((message) => [message.role, message.text]), [['user', rich], ['assistant', richer]])
+    const v2Scanned = v2Scan(onlyV2, 'only')
+    assert.deepEqual(v2Scanned.report.queued.map((item) => item.source_ref).sort(), ['opencode:ses_v2a', 'opencode:ses_v2b'])
+    assert.deepEqual(v2Scanned.queue.map((entry) => entry.cwd).sort(), ['/a/other', '/a/work'])
+    assert.equal(v2Scanned.queue.some((entry) => entry.excerpt.includes('hidden thoughts')), false)
+    assert.throws(() => harvestLib.readOpencodeSession(onlyV2.db, 'ses_missing', onlyV2.env), /not found/)
+
+    const v1Only = v2Case('v1', [
+      'CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, time_created INTEGER, time_updated INTEGER);',
+      'CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);',
+      'CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, time_created INTEGER, data TEXT);',
+      `INSERT INTO session VALUES ('ses_v1a', '/a/work', ${ocThen}, ${ocThen});`,
+      `INSERT INTO message VALUES ('m1', 'ses_v1a', ${ocThen + 1}, ${v2Sql(JSON.stringify({ role: 'user' }))});`,
+      `INSERT INTO part VALUES ('p1', 'm1', ${ocThen + 1}, ${v2Sql(JSON.stringify({ type: 'text', text: rich }))});`,
+      `INSERT INTO message VALUES ('m2', 'ses_v1a', ${ocThen + 2}, ${v2Sql(JSON.stringify({ role: 'assistant' }))});`,
+      `INSERT INTO part VALUES ('p2', 'm2', ${ocThen + 2}, ${v2Sql(JSON.stringify({ type: 'text', text: richer }))});`,
+    ])
+    assert.deepEqual(harvestLib.listOpencodeSessions(v1Only.env).map((item) => [item.id, item.cwd]), [['ses_v1a', '/a/work']])
+    assert.deepEqual(v2Scan(v1Only, 'v1').report.queued.map((item) => item.source_ref), ['opencode:ses_v1a'])
+
+    const bothTables = v2Case('both', [
+      'CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, time_created INTEGER, time_updated INTEGER);',
+      'CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);',
+      'CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, time_created INTEGER, data TEXT);',
+      `INSERT INTO session VALUES ('ses_old', '/a/work', ${ocThen}, ${ocThen});`,
+      `INSERT INTO session VALUES ('ses_both', '/a/stale', ${ocThen}, ${ocThen});`,
+      `INSERT INTO session VALUES ('ses_empty', '/a/stale', ${ocThen}, ${ocThen});`,
+      `INSERT INTO message VALUES ('m3', 'ses_empty', ${ocThen + 1}, ${v2Sql(JSON.stringify({ role: 'user' }))});`,
+      `INSERT INTO part VALUES ('p3', 'm3', ${ocThen + 1}, ${v2Sql(JSON.stringify({ type: 'text', text: rich }))});`,
+      `INSERT INTO message VALUES ('m3b', 'ses_empty', ${ocThen + 2}, ${v2Sql(JSON.stringify({ role: 'assistant' }))});`,
+      `INSERT INTO part VALUES ('p3b', 'm3b', ${ocThen + 2}, ${v2Sql(JSON.stringify({ type: 'text', text: richer }))});`,
+      `INSERT INTO message VALUES ('m1', 'ses_old', ${ocThen + 1}, ${v2Sql(JSON.stringify({ role: 'user' }))});`,
+      `INSERT INTO part VALUES ('p1', 'm1', ${ocThen + 1}, ${v2Sql(JSON.stringify({ type: 'text', text: rich }))});`,
+      `INSERT INTO message VALUES ('m1b', 'ses_old', ${ocThen + 2}, ${v2Sql(JSON.stringify({ role: 'assistant' }))});`,
+      `INSERT INTO part VALUES ('p1b', 'm1b', ${ocThen + 2}, ${v2Sql(JSON.stringify({ type: 'text', text: richer }))});`,
+      `INSERT INTO message VALUES ('m2', 'ses_both', ${ocThen + 1}, ${v2Sql(JSON.stringify({ role: 'user' }))});`,
+      `INSERT INTO part VALUES ('p2', 'm2', ${ocThen + 1}, ${v2Sql(JSON.stringify({ type: 'text', text: 'stale question from the old schema' }))});`,
+      `INSERT INTO message VALUES ('m2b', 'ses_both', ${ocThen + 2}, ${v2Sql(JSON.stringify({ role: 'assistant' }))});`,
+      `INSERT INTO part VALUES ('p2b', 'm2b', ${ocThen + 2}, ${v2Sql(JSON.stringify({ type: 'text', text: 'stale answer from the old schema' }))});`,
+      ...v2Schema,
+      ...v2Session('ses_new', '/a/work', ocThen),
+      ...v2Session('ses_both', '/a/work', ocThen),
+      `INSERT INTO session_v2 VALUES ('ses_empty', 'prj', 'slug', '/a/work', '2.4.0', ${ocThen}, ${ocThen});`,
+    ])
+    assert.deepEqual(harvestLib.listOpencodeSessions(bothTables.env).map((item) => item.id).sort(), ['ses_both', 'ses_empty', 'ses_new', 'ses_old'], 'a session in both schemas is listed once')
+    assert.equal(harvestLib.listOpencodeSessions(bothTables.env).find((item) => item.id === 'ses_both').cwd, '/a/work', 'the v2 directory wins for a shared id')
+    const bothScanned = v2Scan(bothTables, 'both')
+    assert.deepEqual(bothScanned.report.queued.map((item) => item.source_ref).sort(), ['opencode:ses_both', 'opencode:ses_empty', 'opencode:ses_new', 'opencode:ses_old'])
+    const sharedParsed = harvestLib.readOpencodeSession(bothTables.db, 'ses_both', bothTables.env)
+    assert.equal(sharedParsed.cwd, '/a/work')
+    assert.deepEqual(sharedParsed.messages.map((message) => message.text), [rich, richer], 'the v2 rows win for a shared id')
+    const emptyParsed = harvestLib.readOpencodeSession(bothTables.db, 'ses_empty', bothTables.env)
+    assert.equal(emptyParsed.cwd, '/a/work', 'the v2 directory is kept')
+    assert.deepEqual(emptyParsed.messages.map((message) => message.text), [rich, richer], 'a v2 copy without messages falls back to the v1 messages')
+
+    const flakyBin = path.join(temp, 'oc-v2-flaky-bin')
+    fs.mkdirSync(flakyBin, { recursive: true })
+    fs.writeFileSync(path.join(flakyBin, 'sqlite3'), `#!/bin/sh\ncase "$*" in *session_v2*) echo 'Error: database is locked' >&2; exit 5;; esac\nexec '${realSqlite}' "$@"\n`, { mode: 0o755 })
+    const flakyEnv = { ...bothTables.env, PATH: `${flakyBin}:${env.PATH}` }
+    assert.throws(() => harvestLib.readOpencodeSession(bothTables.db, 'ses_both', flakyEnv), /locked/, 'a transient v2 error does not fall back to the stale v1 rows')
+    assert.deepEqual(harvestLib.listOpencodeSessions(flakyEnv), [], 'a transient v2 error does not list the stale v1 rows')
   }
 
   const exBase = fs.realpathSync(fs.mkdtempSync(path.join(temp, 'excl-')))
@@ -552,6 +645,18 @@ try {
       const fixture = fs.readFileSync(museFixture, 'utf8').trim().split('\n').filter((line) => !line.includes('runtime.session.metadata'))
       const facts = dirs.map((dir, index) => ({ record_type: 'event', id: `facts-${index}`, sequence: 100 + index, stream: { id: 'ex-muse', kind: 'session' }, payload_type: index % 2 ? 'runtime.session.route_facts' : 'runtime.session.metadata', payload: { record: index % 2 ? { cwd: dir } : { workspace_root: dir } } }))
       fs.writeFileSync(file, [facts[0], ...fixture.map((line) => JSON.parse(line)), ...facts.slice(1)].filter(Boolean).map((line) => JSON.stringify(line)).join('\n'))
+    } else if (harness === 'opencode-v2') {
+      fs.mkdirSync(caseEnv.OPENCODE_DATA_DIR, { recursive: true })
+      const built = spawnSync('sqlite3', [path.join(caseEnv.OPENCODE_DATA_DIR, 'opencode.db')], { encoding: 'utf8', input: [
+        'CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, slug TEXT NOT NULL, directory TEXT NOT NULL, version TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);',
+        'CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);',
+        'CREATE TABLE session_part (message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL, type TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (message_id, ordinal));',
+        `INSERT INTO session_v2 VALUES ('ses_ex', 'prj', 'slug', ${exSql(dirs[0] ?? '')}, '2.4.0', ${exThen}, ${exThen});`,
+        ...exTexts.map(([role, text], index) => role === 'user'
+          ? `INSERT INTO session_message VALUES ('m${index}', 'ses_ex', 'user', ${index}, ${exThen + index}, ${exThen + index}, ${exSql(JSON.stringify({ text, ...(dirs[1] !== undefined ? { path: { cwd: dirs[1] } } : {}) }))});`
+          : `INSERT INTO session_message VALUES ('m${index}', 'ses_ex', 'assistant', ${index}, ${exThen + index}, ${exThen + index}, '{"content":[]}');\nINSERT INTO session_part VALUES ('m${index}', 'ses_ex', 0, 'text', ${exThen + index}, ${exThen + index}, ${exSql(JSON.stringify({ type: 'text', text, ...(dirs[2] !== undefined ? { path: { root: dirs[2] } } : {}) }))});`),
+      ].join('\n') })
+      assert.equal(built.status, 0, built.stderr)
     } else {
       fs.mkdirSync(caseEnv.OPENCODE_DATA_DIR, { recursive: true })
       const message = (id, role, time, data = {}) => `INSERT INTO message VALUES (${exSql(id)}, 'ses_ex', ${time}, ${exSql(JSON.stringify({ role, ...data }))});`
@@ -568,7 +673,7 @@ try {
     if (file) old(file)
     fs.mkdirSync(path.join(caseState, 'harvest'), { recursive: true })
     if (listed !== null) fs.writeFileSync(path.join(caseState, 'harvest/exclude'), listed)
-    const report = harvestLib.harvestScan(vault, { harnesses: [harness], stateDir: caseState, env: caseEnv })
+    const report = harvestLib.harvestScan(vault, { harnesses: [harness === 'opencode-v2' ? 'opencode' : harness], stateDir: caseState, env: caseEnv })
     return { report, state: caseState, env: caseEnv, file }
   }
   const exBlocked = (harness, dirs, listed) => {
@@ -595,6 +700,17 @@ try {
     exBlocked(harness, [exElsewhere, exWork], exList)
     exBlocked(harness, [exElsewhere, path.join(exWork, 'pkg/sub')], exList)
     exBlocked(harness, [exWork, exElsewhere], exList)
+  }
+  if (realSqlite) {
+    exQueued('opencode-v2', [exWork], null)
+    exQueued('opencode-v2', [exWork], '')
+    exQueued('opencode-v2', [exElsewhere], exList)
+    exBlocked('opencode-v2', [exWork], exList)
+    exBlocked('opencode-v2', [path.join(exWork, 'pkg/sub')], exList)
+    exBlocked('opencode-v2', [exElsewhere, exWork], exList)
+    exBlocked('opencode-v2', [exElsewhere, exElsewhere, exWork], exList)
+    exQueued('opencode-v2', [exElsewhere, exElsewhere], exList)
+    assert.equal(exCase('opencode-v2', [], exList).report.excluded_unknown_dir, 1)
   }
   exBlocked('claude', [path.join(exWork, 'pkg/sub')], exList)
   exBlocked('claude', [exWork], `${exWork}/\n`)
