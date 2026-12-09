@@ -31,7 +31,7 @@ import {
 import { bumpMetrics } from './harvest.mjs'
 import { askJev, noul } from './typesafe-judge.mjs'
 import { buildManifest, createdDate, invalidateManifest, listStagedMarkdown, queryVault, validateVault } from './vault.mjs'
-import { writeChecked } from './write-journal.mjs'
+import { writeChecked, writeTrace } from './write-journal.mjs'
 import { parseMarkdownText } from './frontmatter.mjs'
 
 function stateDir() {
@@ -76,11 +76,26 @@ function snapshotVault(root, drafts = []) {
 
 const sameBytes = (a, b) => a !== undefined && b !== undefined && a.bytes.equals(b.bytes)
 
-function restoreVault(root, before, after, drafts) {
+/** The vault files an action wrote, as snapshot keys. A path outside the vault never matches. */
+function ownPaths(root, written) {
+  const own = new Set()
+  let real = root
+  try { real = fs.realpathSync(root) } catch {}
+  for (const file of written) {
+    for (const base of [root, real]) {
+      const relative = path.relative(base, file)
+      if (relative && !relative.startsWith('..') && !path.isAbsolute(relative)) own.add(path.join(root, relative))
+    }
+  }
+  return own
+}
+
+function restoreVault(root, before, after, drafts, written) {
   const current = snapshotVault(root, drafts)
   const relative = (file) => path.relative(root, file)
-  const created = [...after.keys()].filter((file) => !before.has(file))
-  const rewritten = [...before.keys()].filter((file) => !sameBytes(before.get(file), after.get(file)))
+  const own = ownPaths(root, written)
+  const created = [...after.keys()].filter((file) => !before.has(file) && own.has(file))
+  const rewritten = [...before.keys()].filter((file) => !sameBytes(before.get(file), after.get(file)) && own.has(file))
   for (const file of created) {
     if (current.has(file) && !sameBytes(current.get(file), after.get(file))) throw new Error(`restore conflict: ${relative(file)} changed after the action`)
   }
@@ -105,7 +120,9 @@ function applyGuarded(root, apply, drafts = []) {
   const before = snapshotVault(root, drafts)
   let result
   let thrown = null
-  try { result = apply() } catch (error) { thrown = error }
+  const written = new Set()
+  writeTrace.sink = written
+  try { result = apply() } catch (error) { thrown = error } finally { writeTrace.sink = null }
   hooks.duringApply?.()
   const after = snapshotVault(root, drafts)
   hooks.afterApply?.()
@@ -113,7 +130,7 @@ function applyGuarded(root, apply, drafts = []) {
   if (health?.ok) return { result, health, rolledBack: false }
   const error = oneLine(thrown ? thrown.message : health.first_error)
   try {
-    restoreVault(root, before, after, drafts)
+    restoreVault(root, before, after, drafts, written)
   } catch (failure) {
     return { result, health, error, rolledBack: true, restoreError: oneLine(failure.message) }
   }
