@@ -69,7 +69,7 @@ export const readLock = (root, { dropOutsideSet = false } = {}) => {
   } catch {
     throw new Refusal(`${LOCK_FILE} is not valid JSON`)
   }
-  if (!lock || lock.version !== 1 || typeof lock.source !== 'string' || typeof lock.commit !== 'string' || !/^[0-9a-f]{40,64}$/.test(lock.commit) || !lock.files || typeof lock.files !== 'object' || Array.isArray(lock.files)) {
+  if (!lock || lock.version !== 1 || (lock.source !== undefined && typeof lock.source !== 'string') || typeof lock.commit !== 'string' || !/^[0-9a-f]{40,64}$/.test(lock.commit) || !lock.files || typeof lock.files !== 'object' || Array.isArray(lock.files)) {
     throw new Refusal(`${LOCK_FILE} has an unexpected shape`)
   }
   const dropped = []
@@ -173,10 +173,10 @@ const sourceId = (source) => {
   } catch {
     remote = ''
   }
-  return remote || source
+  return remote
 }
 
-const isRemote = (id) => !path.isAbsolute(id)
+const isRemote = (id) => typeof id === 'string' && id !== '' && !path.isAbsolute(id)
 
 const head = (source) => git(source, ['rev-parse', 'HEAD']).toString('utf8').trim()
 
@@ -325,7 +325,7 @@ const sync = (root, { from, overwriteLocal, caseInsensitive = detectCaseInsensit
       }
     }
   }
-  writeAtomic(path.join(root, LOCK_FILE), `${JSON.stringify({ version: 1, source: sourceName, commit, files }, null, 2)}\n`, '0644')
+  writeAtomic(path.join(root, LOCK_FILE), `${JSON.stringify({ version: 1, ...(sourceName ? { source: sourceName } : {}), commit, files }, null, 2)}\n`, '0644')
   return `engine-sync: ${commit.slice(0, 12)}: ${written} written, ${Object.keys(files).length - written} unchanged, ${deleted} removed`
 }
 
