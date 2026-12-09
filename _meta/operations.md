@@ -201,7 +201,7 @@ every drifted locked file and never fails on it.
 
 | Run | Where | When | Writes to `kb/` |
 | --- | --- | --- | --- |
-| `nightly --push` | LaunchAgent on the vault owner's machine | daily, 05:15 by default | yes, the only scheduled writer |
+| `nightly --push` | LaunchAgent (macOS) or systemd user timer (Linux) on the vault owner's machine | daily, 05:15 by default | yes, the only scheduled writer |
 | harvest hook | Claude `SessionEnd` hook | at each session end | no, queues the ended session for a scored scan |
 | `loop --ci` / CI workflow | GitHub Actions | on push and PR | no, hygiene checks only |
 | `alambic-sidekick-daily.yml` | GitHub Actions, manual dispatch | on demand | yes, one-off fallback heal |
@@ -214,13 +214,29 @@ More in `kb/alambic-self-improvement-loop.md`,
 ## Nightly, the scheduled writer
 
 `alambic nightly --push` runs on the machine that owns the vault, from a
-LaunchAgent that `setup --schedule` installs. Other machines stay on dry-run
-and pull.
+LaunchAgent (macOS) or a systemd user timer (Linux) that `setup --schedule`
+installs. Other machines stay on dry-run and pull.
 
 ```bash
 _meta/alambic setup --yes --name work --schedule 05:15 --harvest-hook
 npm run nightly:dry   # partial preview: enrich skipped, sidekick dry-run, gates on the live checkout
 ```
+
+On Linux, setup writes `~/.config/systemd/user/<handle>-nightly.service` and
+`.timer`. The timer fires at the `--schedule` time (`OnCalendar`) with
+`Persistent=true`, so a run missed while the machine was off starts at the next
+boot or login. The service runs your login shell with
+`-lc 'exec <node> <engine>/_meta/alambic.mjs nightly --push --json'`, carries
+only paths, and logs to the journal (`journalctl --user -u <handle>-nightly`).
+Setup warns when `loginctl show-user` reports `Linger=no`: without
+`loginctl enable-linger` the timer only runs while you are logged in.
+`setup --status` reports `not-loaded` when the timer is not enabled. Setup
+writes under `XDG_CONFIG_HOME`; if the systemd user manager sees another value,
+`enable` fails with "unit not found" and setup rolls back, so run it from a
+shell with the same value.
+`setup --uninstall --yes` disables the timer, clears its persistent stamp with
+`systemctl clean --what=state` (so a reinstall does not fire at once), removes
+both files and reloads systemd.
 
 A green dry-run does not guarantee the next push. It skips enrich, never
 applies sidekick writes, and checks the live checkout instead of an exported

@@ -69,7 +69,8 @@ npm shortcuts: `status`, `doctor`, `setup`, `validate`, `lint`, `session`,
 3. **Promote.** Each night, `nightly --push` on the vault owner's machine
    heals and promotes, runs every gate (validate, lint, leak-scan, evals), and
    commits `kb/` and `ref/` only when all of them are green. It is the only
-   scheduled writer to `kb/`.
+   scheduled writer to `kb/`. `setup --schedule` installs it as a LaunchAgent
+   on macOS or a systemd user timer on Linux.
 4. **Read.** Agents query the fresher notes the next day and record
    `feedback`. A miss means you stage a sourced draft yourself.
 
