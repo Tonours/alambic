@@ -177,7 +177,11 @@ files under `_meta/`, plus `package.json`, `npm-shrinkwrap.json` and
 data stays put: `_meta/evals/`, `_meta/enrich-ledger.json`,
 `_meta/technical-attention-policy.json`, `_meta/youtube-knowledge-sources.tsv`
 and the lock itself. Files listed in the previous lock that left the source are
-deleted; nothing else is touched.
+deleted; nothing else is touched. Once a lock exists, a file the lock does not
+record, that exists in the vault with bytes different from the source, is a
+collision: the sync refuses, names it, writes nothing and exits 1, even with
+`--overwrite-local`. Move or delete the vault file, then rerun. Equal bytes are
+adopted silently.
 
 `_meta/engine.lock.json` records the source, its commit and, per file, a
 sha256 and a mode. The source is the checkout's `remote.origin.url` with
@@ -190,7 +194,7 @@ credentials and a trailing `.git` removed. A checkout with no remote records no
 ```
 
 Without `--overwrite-local` a sync refuses, naming the files, when one of them
-differs from the lock or when this is the first sync. Checkouts at different paths count as the same
+differs from the lock or when this is the first sync (a collision, above, refuses regardless). Checkouts at different paths count as the same
 source; only two different remote URLs refuse.
 `--check` exits 1 naming files whose bytes or mode differ from the lock. With
 `--from` it also fails when a file differs from the source tree at the locked
