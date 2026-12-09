@@ -201,7 +201,7 @@ every drifted locked file and never fails on it.
 
 | Run | Where | When | Writes to `kb/` |
 | --- | --- | --- | --- |
-| `nightly --push` | LaunchAgent (macOS) or systemd user timer (Linux) on each machine that holds agent sessions | daily, one slot per machine (05:15 by default) | yes, the only scheduled writer on that machine |
+| `nightly --push` | LaunchAgent (macOS) or systemd user timer (Linux) on each machine that holds agent sessions | daily, one slot per machine (05:15 by default) | yes, one scheduled writer per machine |
 | harvest hook | Claude `SessionEnd` hook | at each session end | no, queues the ended session for a scored scan |
 | `loop --ci` / CI workflow | GitHub Actions | on push and PR | no, hygiene checks only |
 | `alambic-sidekick-daily.yml` | GitHub Actions, manual dispatch | on demand | yes, one-off fallback heal |
