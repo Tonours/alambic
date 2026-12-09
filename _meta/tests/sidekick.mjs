@@ -939,7 +939,8 @@ try {
     writeDraft(vault, 'dead-29.md', { raw: deadDraft(`created: ${isoAgo(29)}`) })
     writeDraft(vault, 'dead-twice.md', { raw: deadDraft(`created: ${isoAgo(90)}`, `created: ${isoAgo(91)}`) })
     writeDraft(vault, 'dead-feb31.md', { raw: deadDraft('created: 2026-02-31') })
-    writeDraft(vault, 'dead-unreadable.md', { raw: deadDraft(`created: ${isoAgo(90)}`), ageDays: 90 })
+    const canLock = process.getuid?.() !== 0
+    if (canLock) writeDraft(vault, 'dead-unreadable.md', { raw: deadDraft(`created: ${isoAgo(90)}`), ageDays: 90 })
     writeDraft(vault, 'dead-undated.md', { raw: deadDraft('updated: 2026-01-01'), ageDays: 90 })
     writeDraft(vault, 'only-sources.md', { created: isoAgo(90), sources: ['no/such/source.md'] })
     writeDraft(vault, 'short-and-sources.md', { created: isoAgo(90), sources: ['no/such/source.md'], body: 'Too short.' })
@@ -953,23 +954,23 @@ try {
       writeInboxReceipt(undefined, { inboxPath: rel, text: fs.readFileSync(path.join(vault, rel), 'utf8'), decision: 'accept', reason: 'reviewed for the expiry fixture', sessionOrigin: true })
     }
     await walk(vault, { apply: false })
-    fs.chmodSync(path.join(vault, 'docs/inbox/ai/dead-unreadable.md'), 0)
+    if (canLock) fs.chmodSync(path.join(vault, 'docs/inbox/ai/dead-unreadable.md'), 0)
     const report = await walk(vault)
     const archivedNames = fs.readdirSync(path.join(vault, 'docs/inbox/ai/processed')).sort()
     strict.deepEqual(archivedNames, ['expired-dead-31.md', 'expired-short-and-sources.md'], 'only drafts that cannot pass on their own bytes expire')
     strict.deepEqual(report.expired.sort(), ['docs/inbox/ai/dead-31.md', 'docs/inbox/ai/short-and-sources.md'])
     for (const kept of ['dead-29', 'dead-twice', 'dead-feb31', 'dead-undated', 'only-sources', 'harvest-session', 'harvest-pending', 'tagged-session', 'quoted-origin', 'claude-source']) strict.equal(present(vault, `docs/inbox/ai/${kept}.md`), true, `${kept} is kept`)
     strict.equal(present(vault, 'docs/inbox/manual/manual-short.md'), true, 'a manual draft is kept')
-    strict.equal(present(vault, 'docs/inbox/ai/dead-unreadable.md'), true, 'an unreadable draft is kept')
+    if (canLock) strict.equal(present(vault, 'docs/inbox/ai/dead-unreadable.md'), true, 'an unreadable draft is kept')
     strict.equal(report.freeform.expired, 2)
     strict.equal(report.freeform.promoted, 0)
     strict.equal(report.freeform.kept_by_reason.sources_inspectable, 1, 'a draft failing only sources_inspectable is counted with that reason')
-    strict.equal(report.freeform.kept_by_reason.unreadable, 1)
+    strict.equal(report.freeform.kept_by_reason.unreadable, canLock ? 1 : undefined)
     strict.equal(report.freeform.kept_by_reason.no_valid_created, 3)
     strict.equal(report.freeform.kept_by_reason.session_draft, 4)
     strict.equal(report.freeform.kept_by_reason.manual_inbox, undefined, 'an unreviewed manual draft is outside the autonomous lane')
     strict.equal(report.freeform.kept_by_reason.too_recent, 1)
-    fs.chmodSync(path.join(vault, 'docs/inbox/ai/dead-unreadable.md'), 0o600)
+    if (canLock) fs.chmodSync(path.join(vault, 'docs/inbox/ai/dead-unreadable.md'), 0o600)
   }
 
   {
