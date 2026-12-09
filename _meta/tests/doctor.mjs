@@ -7,6 +7,8 @@ import path from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 
+import { createdDate, inboxHygiene } from '../lib/vault.mjs'
+
 const root = path.resolve(process.argv[2] || path.join(path.dirname(fileURLToPath(import.meta.url)), '../..'))
 const failures = []
 const check = (condition, message) => {
@@ -17,10 +19,10 @@ const vault = path.join(temp, 'vault')
 const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('ALAMBIC_') && key !== 'TYPESAFE_API_KEY')), HOME: path.join(temp, 'home'), XDG_STATE_HOME: path.join(temp, 'state') }
 const cli = (...args) => spawnSync(process.execPath, [path.join(vault, '_meta/alambic.mjs'), ...args], { cwd: temp, env, encoding: 'utf8' })
 const day = 24 * 60 * 60 * 1000
-const draft = (relative, ageDays) => {
+const draft = (relative, ageDays, head = '') => {
   const file = path.join(vault, relative)
   fs.mkdirSync(path.dirname(file), { recursive: true })
-  fs.writeFileSync(file, `# ${path.basename(relative, '.md')}\n\ncapture\n`)
+  fs.writeFileSync(file, `${head}# ${path.basename(relative, '.md')}\n\ncapture\n`)
   const when = new Date(Date.now() - ageDays * day)
   fs.utimesSync(file, when, when)
 }
@@ -47,6 +49,72 @@ try {
   fs.rmSync(path.join(vault, 'docs/inbox/manual/stale-capture.md'))
   const clean = JSON.parse(cli('doctor', '--json').stdout || '{}').inbox || {}
   check(clean.count === 1 && clean.older_than_14_days === 0 && clean.warnings?.length === 0, `a fresh inbox must report no warning: ${JSON.stringify(clean)}`)
+
+  const isoDay = (ageDays) => new Date(Date.now() - ageDays * day).toISOString().slice(0, 10)
+  const created = (...lines) => `---\n${lines.join('\n')}\n---\n`
+  draft('docs/inbox/ai/dated-capture.md', 0, created(`created: ${isoDay(60)}`, 'type: finding'))
+  const dated = JSON.parse(cli('doctor', '--json').stdout || '{}').inbox || {}
+  check(dated.count === 2 && dated.oldest_days === 60 && dated.older_than_14_days === 1, `a fresh-mtime draft created 60 days ago must age 60 days: ${JSON.stringify(dated)}`)
+  fs.rmSync(path.join(vault, 'docs/inbox/ai/dated-capture.md'))
+  draft('docs/inbox/ai/quoted-capture.md', 0, created(`created: "${isoDay(30)}"`))
+  const quoted = JSON.parse(cli('doctor', '--json').stdout || '{}').inbox || {}
+  check(quoted.oldest_days === 30, `a quoted created date must be honoured: ${JSON.stringify(quoted)}`)
+  fs.rmSync(path.join(vault, 'docs/inbox/ai/quoted-capture.md'))
+  draft('docs/inbox/ai/no-frontmatter.md', 0)
+  draft('docs/inbox/ai/impossible-day.md', 0, created('created: 2026-02-31'))
+  draft('docs/inbox/ai/twice.md', 0, created('created: 2026-01-01', 'created: 2026-01-02'))
+  draft('docs/inbox/ai/soon.md', 0, created('created: soon'))
+  draft('docs/inbox/ai/late-block.md', 0, `# title\n\n${created('created: 2026-01-01')}`)
+  const fallback = JSON.parse(cli('doctor', '--json').stdout || '{}').inbox || {}
+  check(fallback.count === 6 && fallback.oldest_days === 0 && fallback.older_than_14_days === 0 && fallback.warnings?.length === 0, `absent or invalid created must fall back to mtime: ${JSON.stringify(fallback)}`)
+
+  const scratch = path.join(temp, 'scratch')
+  const put = (name, text) => {
+    const file = path.join(scratch, 'docs/inbox/ai', name)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, text)
+    return file
+  }
+  const midnight = Date.UTC(2026, 5, 10)
+  put('today.md', created('created: 2026-06-10'))
+  const early = inboxHygiene(scratch, { now: midnight - 60 * 60 * 1000 })
+  check(early.count === 1 && early.oldest_days === 0 && early.warnings.length === 0, `a created date ahead of now must clamp to 0: ${JSON.stringify(early)}`)
+  put('tomorrow.md', created('created: 2026-06-11'))
+  const future = inboxHygiene(scratch, { now: midnight })
+  check(future.count === 2 && future.oldest_days === 0 && future.older_than_14_days === 0, `a future created date must give age 0: ${JSON.stringify(future)}`)
+  fs.rmSync(path.join(scratch, 'docs/inbox/ai/tomorrow.md'))
+  const big = put('big.md', `${created('created: 2026-06-01')}${'x'.repeat(200 * 1024)}`)
+  check(inboxHygiene(scratch, { now: midnight }).oldest_days === 9, 'a large note with a created date must still be aged from it')
+  fs.rmSync(big)
+  if (process.getuid?.() !== 0) {
+    const locked = put('locked.md', created('created: 2026-01-01'))
+    fs.utimesSync(locked, new Date(midnight - 2 * day), new Date(midnight - 2 * day))
+    fs.chmodSync(locked, 0o000)
+    const unreadableNote = inboxHygiene(scratch, { now: midnight })
+    fs.chmodSync(locked, 0o600)
+    check(unreadableNote.count === 2 && unreadableNote.oldest_days === 2 && !unreadableNote.warnings.some((w) => /scan failed/.test(w)), `an unreadable note must fall back to mtime: ${JSON.stringify(unreadableNote)}`)
+  }
+
+  const day0 = Date.UTC(2024, 1, 29)
+  const withBlock = (...lines) => `---\n${lines.join('\n')}\n---\nbody\n`
+  check(createdDate(withBlock('created: 2024-02-29'))?.getTime() === day0, 'leap day 2024-02-29 must be valid')
+  check(createdDate('---\r\ncreated: 2024-02-29\r\n---\r\n')?.getTime() === day0, 'CRLF frontmatter must be valid')
+  check(createdDate(withBlock('created: "2024-02-29"'))?.getTime() === day0, 'matching double quotes must be valid')
+  check(createdDate(withBlock("created: '2024-02-29'"))?.getTime() === day0, 'matching single quotes must be valid')
+  const invalid = {
+    'non-leap 2026-02-29': withBlock('created: 2026-02-29'),
+    'impossible 2026-02-31': withBlock('created: 2026-02-31'),
+    'unpadded date': withBlock('created: 2026-2-3'),
+    'trailing text': withBlock('created: 2026-01-01 x'),
+    'missing closing fence': '---\ncreated: 2026-01-01\nbody\n',
+    'indented key': withBlock('  created: 2026-01-01'),
+    'body only': `---\ntype: x\n---\ncreated: 2026-01-01\n`,
+    'BOM first line': `\uFEFF${withBlock('created: 2026-01-01')}`,
+    'mismatched quotes': withBlock('created: "2026-01-01\''),
+    'two lines': withBlock('created: 2026-01-01', 'created: 2026-01-02'),
+    'space before colon': withBlock('created : 2026-01-01'),
+  }
+  for (const [name, text] of Object.entries(invalid)) check(createdDate(text) === null, `createdDate must reject ${name}`)
 
   check(/^engine: not locked$/m.test(text.stdout) && JSON.parse(json.stdout).engine?.locked === false, 'doctor must report an unlocked engine without a warning')
   const engineFile = '_meta/validate-kb.sh'
