@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { PassThrough, Readable } from 'node:stream'
 
 const root = path.resolve(process.argv[2] || '.')
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'alambic-review-gate-'))
@@ -466,6 +467,223 @@ try {
   assert.equal(untaggedRun.status, 0, untaggedRun.stdout + untaggedRun.stderr)
   assert.match(untaggedRun.stdout, /plan: noop/)
   assert.doesNotMatch(untaggedRun.stdout, /promotes it/, 'an accept the judge will not promote must not claim a promotion')
+
+  const { runReviewQueue } = await import(path.join(root, '_meta/lib/review-queue.mjs'))
+  for (const name of fs.readdirSync(path.join(vault, 'docs/inbox/ai'))) if (name.endsWith('.md')) fs.rmSync(path.join(vault, 'docs/inbox/ai', name))
+  const receiptNames = () => (fs.existsSync(path.join(state, 'reviews')) ? fs.readdirSync(path.join(state, 'reviews')).filter((name) => name.startsWith('inbox-')) : [])
+  const shaOf = (file) => judge.sha256(fs.readFileSync(file, 'utf8'))
+  const queueDraft = (name, summary) => inbox(name, { summary })
+  const walk = async (lines, options = {}) => {
+    const chunks = []
+    const input = new PassThrough()
+    let next = 0
+    const output = { write: (chunk) => {
+      chunks.push(String(chunk))
+      if (/(\? |: )$/.test(String(chunk))) setImmediate(() => { if (next < lines.length) input.write(`${lines[next++]}\n`); else input.end() })
+      return true
+    } }
+    options.setup?.(input)
+    const result = await runReviewQueue(vault, { input, output, tty: true, stateHome: options.stateHome })
+    return { result, text: chunks.join('') }
+  }
+  const clearInbox = () => { for (const name of fs.readdirSync(path.join(vault, 'docs/inbox/ai'))) if (name.endsWith('.md')) fs.rmSync(path.join(vault, 'docs/inbox/ai', name)) }
+
+  const qa = queueDraft('harvest-2026-10-01-codex-qa.md', 'Alpha quorble retention rule keeps the frobnicator warm between upgrades')
+  const staleProbe = queueDraft('harvest-2026-10-01-codex-qp.md', 'Probe quorble retention rule keeps the frobnicator warm between upgrades')
+  const probeBytes = fs.readFileSync(staleProbe, 'utf8')
+  const probeBefore = receiptNames().length
+  assert.throws(() => judge.reviewInbox(vault, rel(staleProbe), { decision: 'reject', reason: 'stale digest', expectedSha256: '0'.repeat(64) }), (error) => error.code === 'draft-changed')
+  assert.equal(receiptNames().length, probeBefore, 'a digest mismatch writes no receipt')
+  assert.equal(fs.readFileSync(staleProbe, 'utf8'), probeBytes, 'a digest mismatch leaves the draft in place')
+  assert.equal(judge.reviewInbox(vault, rel(staleProbe), { decision: 'reject', reason: 'matching digest', expectedSha256: judge.sha256(probeBytes) }).decision, 'reject')
+
+  const nonTtyBefore = receiptNames().length
+  const nonTty = spawnSync(process.execPath, [path.join(root, '_meta/alambic.mjs'), 'review', '--queue'], { encoding: 'utf8', input: 'r\nwhy\nr\nwhy\n', env: { ...process.env, ALAMBIC_ROOT: vault } })
+  assert.equal(nonTty.status, 2, nonTty.stdout + nonTty.stderr)
+  assert.match(nonTty.stderr, /review --queue needs an interactive terminal/)
+  assert.equal(nonTty.stdout.includes(path.basename(qa)), false, 'no draft is listed before the terminal check')
+  assert.equal(receiptNames().length, nonTtyBefore, 'a non-terminal queue run writes no receipt')
+  assert.equal(fs.existsSync(qa), true)
+  await assert.rejects(runReviewQueue(vault, { input: Readable.from([]), output: { write() {} }, tty: false }), /human terminal/)
+
+  const qb = queueDraft('harvest-2026-10-01-codex-qb.md', 'Bravo quorble retention rule keeps the frobnicator warm between upgrades')
+  const qc = queueDraft('harvest-2026-10-01-codex-qc.md', 'Charlie quorble retention rule keeps the frobnicator warm between upgrades')
+  const [shaA, shaB, shaC] = [qa, qb, qc].map(shaOf)
+  const receiptsBefore = receiptNames()
+  const refusedReasons = await walk(['a', '', '   ', 'oracle: nope', 'queue accept reason', 'r', 'queue reject reason', 's'])
+  assert.deepEqual(refusedReasons.result, { accepted: 1, rejected: 1, skipped: 1, quit: false })
+  assert.equal(receiptNames().length - receiptsBefore.length, 2, 'accept, reject and skip write exactly two receipts')
+  for (const [file, sha, decision, reason] of [[qa, shaA, 'accept', 'queue accept reason'], [qb, shaB, 'reject', 'queue reject reason']]) {
+    const receipt = judge.readInboxReceipt(undefined, fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : fs.readFileSync(path.join(vault, 'docs/inbox/ai/processed', `rejected-${path.basename(file)}`), 'utf8'))
+    assert.equal(receipt?.decision, decision)
+    assert.equal(receipt.reason, reason)
+    assert.equal(receipt.inbox_sha256, sha)
+  }
+  assert.equal(judge.readInboxReceipt(undefined, fs.readFileSync(qc, 'utf8')), null, 'a skipped draft gets no receipt')
+  for (const sha of [shaA, shaB, shaC]) assert.ok(refusedReasons.text.includes(sha), 'the sha256 of each draft is shown')
+  assert.ok(refusedReasons.text.includes(fs.readFileSync(qc, 'utf8').split('\n')[3]), 'the draft text is shown')
+  assert.match(refusedReasons.text, /plan: (create|update|noop)/)
+  assert.ok((refusedReasons.text.match(/reason is required|reason must not/g) || []).length >= 3, 'empty and refused reasons ask again')
+
+  const second = await walk([])
+  assert.deepEqual(second.result, { accepted: 0, rejected: 0, skipped: 0, quit: true }, 'end of input quits')
+  assert.ok(second.text.includes(shaC) && !second.text.includes(shaA) && !second.text.includes(shaB), 'drafts holding a valid receipt are not listed')
+  assert.equal(receiptNames().length - receiptsBefore.length, 2, 'end of input writes nothing')
+  const eofAtReason = await walk(['a'])
+  assert.equal(eofAtReason.result.quit, true)
+  assert.equal(receiptNames().length - receiptsBefore.length, 2, 'end of input at the reason prompt writes nothing')
+
+  const qcOriginal = fs.readFileSync(qc, 'utf8')
+  const qcRewritten = qcOriginal.replace('Charlie quorble retention rule keeps the frobnicator warm between upgrades', 'Charlie')
+  const planOriginal = judge.planInboxPromotion(vault, rel(qc))
+  fs.writeFileSync(qc, qcRewritten)
+  const planRewritten = judge.planInboxPromotion(vault, rel(qc))
+  fs.writeFileSync(qc, qcOriginal)
+  assert.notDeepEqual(planOriginal, planRewritten, 'the fixture edit changes the plan')
+  const qcPlanLine = (plan) => `plan: ${plan.action}${plan.target ? ` ${plan.target}` : ''}`
+  const readFileOriginal = fs.readFileSync
+  let qcSwapped = false
+  fs.readFileSync = function (file, ...rest) {
+    const out = readFileOriginal.call(this, file, ...rest)
+    if (!qcSwapped && file === qc) { qcSwapped = true; fs.writeFileSync(qc, qcRewritten) }
+    return out
+  }
+  let qcRaced
+  try { qcRaced = await walk(['a', 'racing accept']) } finally { fs.readFileSync = readFileOriginal }
+  assert.equal(qcSwapped, true)
+  const qcFirstView = qcRaced.text.slice(0, qcRaced.text.indexOf(judge.sha256(qcRewritten)))
+  assert.ok(qcFirstView.includes(shaC) && qcFirstView.includes(qcPlanLine(planOriginal)) && !qcFirstView.includes(qcPlanLine(planRewritten)), 'the plan comes from the displayed bytes')
+  assert.match(qcRaced.text, /changed after it was shown/)
+  assert.ok(qcRaced.text.includes(judge.sha256(qcRewritten)), 'the edited draft is shown again with its new bytes')
+  assert.ok(qcRaced.text.slice(qcRaced.text.indexOf(judge.sha256(qcRewritten))).includes(qcPlanLine(planRewritten)))
+  assert.equal(qcRaced.result.accepted, 0)
+  assert.equal(receiptNames().length - receiptsBefore.length, 2, 'a draft edited after display gets no receipt')
+  assert.equal(fs.readFileSync(qc, 'utf8'), qcRewritten)
+
+  const escapeDraft = queueDraft('harvest-2026-10-01-codex-qe.md', 'Echo quorble retention rule keeps the frobnicator warm between upgrades')
+  fs.appendFileSync(escapeDraft, '\n\u001b[2Jhidden\n')
+  const escaped = await walk(['s', 'q'])
+  assert.ok(escaped.text.includes('hidden'), 'the draft with control characters is shown')
+  assert.equal(escaped.text.includes('\u001b'), false, 'control characters in a draft are not echoed to the terminal')
+  assert.equal(escaped.result.quit, true)
+
+
+  const { displayText } = await import(path.join(root, '_meta/lib/review-queue.mjs'))
+  const cp = (...codes) => String.fromCodePoint(...codes)
+  for (const [label, code] of [['tag', 0xe0041], ['word joiner', 0x2060], ['soft hyphen', 0xad], ['grapheme joiner', 0x34f], ['variation selector', 0xfe0f], ['hangul filler', 0x3164], ['rlo', 0x202e], ['line separator', 0x2028], ['escape', 0x1b], ['interlinear annotation', 0xfff9], ['arabic number sign', 0x600]]) {
+    assert.equal(displayText(`x${cp(code)}y`), `x\\u{${code.toString(16)}}y`, `${label} is escaped`)
+  }
+  assert.equal(displayText('café 😀\n\tok'), 'café 😀\n\tok', 'accented text, emoji, newline and tab are unchanged')
+
+  clearInbox()
+  const escapedName = `harvest-2026-10-01-codex-${cp(0x1b)}]52;c;QQ==${cp(7)}${cp(0x202e)}-esc.md`
+  queueDraft(escapedName, 'Foxtrot quorble retention rule keeps the frobnicator warm between upgrades')
+  const brokenDraft = path.join(vault, 'docs/inbox/ai/harvest-2026-10-01-codex-broken.md')
+  fs.writeFileSync(brokenDraft, `no frontmatter ${cp(0x1b)}[2J here\n`)
+  const hiddenDraft = queueDraft('harvest-2026-10-01-codex-zz.md', 'Golf quorble retention rule keeps the frobnicator warm between upgrades')
+  fs.appendFileSync(hiddenDraft, `\ntag${cp(0xe0041)}joiner${cp(0x2060)}end\n`)
+  const hostile = await walk(['s', 's'])
+  assert.equal(hostile.result.skipped, 2, 'a draft whose view cannot be built does not abort the walk')
+  assert.match(hostile.text, /skipped docs\/inbox\/ai\/harvest-2026-10-01-codex-broken\.md: /)
+  for (const raw of [cp(0x1b), cp(7), cp(0x202e), cp(0xe0041), cp(0x2060)]) assert.equal(hostile.text.includes(raw), false, `no raw U+${raw.codePointAt(0).toString(16)} reaches the terminal`)
+  for (const code of ['1b', '202e', '7']) assert.ok(hostile.text.includes(`\\u{${code}}`), `escaped form of U+${code} is printed`)
+  assert.match(hostile.text, /--- end of draft docs\/inbox\/ai\/harvest-2026-10-01-codex-\\u\{1b\}\]52;c;QQ==\\u\{7\}\\u\{202e\}-esc\.md sha256 [0-9a-f]{64} ---/, 'the footer repeats the escaped path and the sha256')
+  assert.equal(receiptNames().length - receiptsBefore.length, 2)
+
+  clearInbox()
+  queueDraft('harvest-2026-10-01-codex-ha.md', 'Hotel quorble retention rule keeps the frobnicator warm between upgrades')
+  const answers = await walk(['abort', 'stop', 'q'])
+  assert.equal(answers.result.quit, true)
+  assert.equal((answers.text.match(/answer accept, reject, skip or quit/g) || []).length, 2, 'abort and stop ask again')
+  assert.equal(receiptNames().length - receiptsBefore.length, 2)
+  assert.equal((await walk(['SKIP '])).result.skipped, 1, 'answers are trimmed and case-insensitive')
+
+  clearInbox()
+  const unsafe = inbox('harvest-2026-10-01-codex-ia.md', { summary: 'India quorble retention rule keeps the frobnicator warm between upgrades', text: `${body} token ${'gh'}${'p_'}${'A'.repeat(30)}` })
+  const notRecorded = await walk(['r', 'unsafe draft'])
+  assert.match(notRecorded.text, /not recorded: inbox note contains unsafe content/)
+  assert.deepEqual(notRecorded.result, { accepted: 0, rejected: 0, skipped: 0, quit: false })
+  assert.equal(receiptNames().length - receiptsBefore.length, 2, 'a refused draft writes no receipt')
+  fs.rmSync(unsafe)
+
+  if (process.getuid?.() !== 0) {
+    const archiveDraft = queueDraft('harvest-2026-10-01-codex-ja.md', 'Juliet quorble retention rule keeps the frobnicator warm between upgrades')
+    const processed = path.join(vault, 'docs/inbox/ai/processed')
+    fs.mkdirSync(processed, { recursive: true })
+    fs.chmodSync(processed, 0o500)
+    let archiveFailed
+    try { archiveFailed = await walk(['r', 'archive will fail']) } finally { fs.chmodSync(processed, 0o700) }
+    assert.match(archiveFailed.text, /recorded, archive failed: /)
+    assert.doesNotMatch(archiveFailed.text, /not recorded/)
+    assert.equal(archiveFailed.result.rejected, 1, 'the decision is counted')
+    assert.equal(receiptNames().length - receiptsBefore.length, 3, 'the receipt was written before the archive failed')
+    assert.equal(fs.existsSync(archiveDraft), true)
+    fs.rmSync(archiveDraft)
+  }
+
+  clearInbox()
+  queueDraft('harvest-2026-10-01-codex-ka.md', 'Kilo quorble retention rule keeps the frobnicator warm between upgrades')
+  queueDraft('harvest-2026-10-01-codex-kb.md', 'Lima quorble retention rule keeps the frobnicator warm between upgrades')
+  const aheadBefore = receiptNames().length
+  const aheadInput = new PassThrough()
+  let aheadPrompts = 0
+  const aheadOutput = { write: (chunk) => {
+    if (/(\? |: )$/.test(String(chunk))) {
+      aheadPrompts += 1
+      if (aheadPrompts === 1) setImmediate(() => aheadInput.write('a\nwhy\na\nwhy\n'))
+      if (aheadPrompts === 3) setImmediate(() => aheadInput.end())
+    }
+    return true
+  } }
+  const typedAhead = await runReviewQueue(vault, { input: aheadInput, output: aheadOutput, tty: true })
+  assert.equal(typedAhead.accepted, 1, 'lines typed before a draft appeared never answer its prompt')
+  assert.equal(typedAhead.quit, true)
+  assert.equal(receiptNames().length - aheadBefore, 1)
+  clearInbox()
+
+
+  const hookRead = async (target, onRead, run) => {
+    const original = fs.readFileSync
+    fs.readFileSync = function (file, ...rest) {
+      const out = original.call(this, file, ...rest)
+      if (file === target) onRead()
+      return out
+    }
+    try { return await run() } finally { fs.readFileSync = original }
+  }
+
+  const raceFirst = queueDraft('harvest-2026-10-02-codex-ma.md', 'Mike quorble retention rule keeps the frobnicator warm between upgrades')
+  const raceSecond = queueDraft('harvest-2026-10-02-codex-mb.md', 'November quorble retention rule keeps the frobnicator warm between upgrades')
+  const raceBefore = receiptNames().length
+  let pushed = false
+  let raceInput
+  const raced2 = await hookRead(raceSecond, () => { if (!pushed) { pushed = true; setImmediate(() => raceInput.write('r\nwhy\n')) } }, () => walk(['a', 'why'], { setup: (input) => { raceInput = input } }))
+  assert.equal(pushed, true)
+  assert.deepEqual(raced2.result, { accepted: 1, rejected: 0, skipped: 0, quit: true }, 'input arriving while the next view is built never answers its prompt')
+  assert.equal(receiptNames().length - raceBefore, 1)
+  assert.equal(fs.existsSync(raceSecond), true)
+  clearInbox()
+
+  const churn = queueDraft('harvest-2026-10-02-codex-na.md', 'Oscar quorble retention rule keeps the frobnicator warm between upgrades')
+  const churnBefore = receiptNames().length
+  const churned = await hookRead(churn, () => fs.appendFileSync(churn, ' x'), () => walk(['a', 'why', 'a', 'why', 'a', 'why']))
+  assert.match(churned.text, /skipped docs\/inbox\/ai\/harvest-2026-10-02-codex-na\.md: changed during review 3 times/)
+  assert.equal(churned.result.accepted, 0)
+  assert.equal(receiptNames().length, churnBefore, 'a draft that keeps changing gets no receipt')
+  clearInbox()
+
+  const badBytes = path.join(vault, 'docs/inbox/ai/harvest-2026-10-02-codex-pa.md')
+  fs.writeFileSync(badBytes, Buffer.concat([Buffer.from(fs.readFileSync(queueDraft('harvest-2026-10-02-codex-pb.md', 'Papa quorble retention rule keeps the frobnicator warm between upgrades'), 'utf8')), Buffer.from([0xff, 0x0a])]))
+  fs.rmSync(path.join(vault, 'docs/inbox/ai/harvest-2026-10-02-codex-pb.md'))
+  const invalid = await walk(['s'])
+  assert.ok(invalid.text.includes('\\u{fffd}') && !invalid.text.includes(String.fromCodePoint(0xfffd)), 'an invalid byte is marked')
+  clearInbox()
+
+  queueDraft('.harvest-2026-10-02-codex-dot.md', 'Quebec quorble retention rule keeps the frobnicator warm between upgrades')
+  const dotted = await walk([])
+  assert.equal(dotted.text.includes('.harvest-2026-10-02-codex-dot.md'), false, 'dot files are not listed')
+  clearInbox()
+
   console.log('review-gate: ok')
 } finally {
   fs.rmSync(temp, { recursive: true, force: true })

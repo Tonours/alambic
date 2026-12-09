@@ -490,6 +490,23 @@ live in `kb/adr-alambic-local-session-harvest.md`. `harvest digest --out` and
 `harvest ack --digest` hand the queue to another writer (a vault with its own
 capture agent) and clear it only after that writer pushed.
 
+`review --queue` walks the session drafts that hold no valid receipt for their
+current bytes. It needs a human terminal and exits 2 without one, before it
+reads any draft. For each draft it reads the file once, prints the path, the
+sha256, the text and the promotion plan computed from those same bytes, then
+asks accept, reject, skip or quit; accept and reject take a reason, and an empty
+or refused reason asks again. The decision carries that sha256, so a draft
+edited after it was shown gets no receipt and is shown again with its new
+bytes. Answers are `a`/`accept`, `r`/`reject`, `s`/`skip` and `q`/`quit`;
+anything else asks again, and lines typed before a draft appeared are dropped.
+Every draft-derived string is printed with control, format and invisible
+characters escaped as `\u{..}`. A decision that failed prints
+`not recorded: ...` and writes no receipt. One that wrote its receipt but then
+failed to archive a rejected draft prints `recorded, archive failed: ...` and
+counts as a decision. A draft whose view cannot be built is skipped with a
+`skipped ...` line. End of input quits and writes nothing further. There is no
+accept-all.
+
 With a named vault, run harvest and review through the named shim, so queue
 counters and receipts land in the state dir the nightly reads:
 
