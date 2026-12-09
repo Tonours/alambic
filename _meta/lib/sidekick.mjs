@@ -406,12 +406,16 @@ export async function runSidekick(root, {
   const rolledBackDrafts = readRolledBack()
   let remaining = budget.remaining
   const drafts = { judged: 0, promoted: 0, would_promote: 0, expired: 0, would_expire: 0, kept: 0, unreached: 0, noop: 0, kept_by_reason: {} }
+  let retryGuardError = null
+  const persistGuard = () => {
+    try { writeRolledBack(root, rolledBackDrafts) } catch (error) { retryGuardError = oneLine(error instanceof Error ? error.message : error) }
+  }
   const expired = []
   const wouldExpire = []
   let candidates = []
   let walking = false
   try {
-    const staged = (restoreFailure ? [] : listStagedMarkdown(root))
+    const staged = listStagedMarkdown(root)
       .filter((file) => !file.includes(`${path.sep}processed${path.sep}`))
       .filter((file) => inAutonomousLane(root, file))
     const recordNoop = (judgment) => {
@@ -420,7 +424,7 @@ export async function runSidekick(root, {
       noops.push({ ...judgment, applied: Boolean(result?.ok) })
     }
     const pending = staged.filter((file) => awaitsReview(root, file))
-    for (const file of pending) {
+    for (const file of restoreFailure ? [] : pending) {
       const judgment = judgeFreeformNote(root, file, { freeformBudgetRemaining: remaining })
       if (judgment.decision === 'noop') recordNoop(judgment)
       else reviewRequired.push({ path: judgment.path, decision: 'review_required', suggested_action: `alambic review --inbox ${judgment.path} --decision accept|reject --reason TEXT` })
@@ -465,7 +469,7 @@ export async function runSidekick(root, {
     }
 
     for (const candidate of candidates) {
-      if (promotions >= maxFreeform || walkRemaining <= 0) break
+      if (restoreFailure || promotions >= maxFreeform || walkRemaining <= 0) break
       const { file } = candidate
       const lexicalJudgment = candidate.text === null
         ? judgeFreeformNote(root, file, { freeformBudgetRemaining: walkRemaining })
@@ -521,7 +525,7 @@ export async function runSidekick(root, {
       if (guarded.rolledBack) {
         if (guarded.restored?.ok) {
           rolledBackDrafts[judgment.path] = { sha256: draftSha, error: guarded.error, at: new Date().toISOString() }
-          writeRolledBack(root, rolledBackDrafts)
+          persistGuard()
         }
         actions.push(rolledBackAction({ type: 'freeform_promote', judgment }, guarded))
         keep(['rolled_back'])
@@ -545,7 +549,7 @@ export async function runSidekick(root, {
       actions.push({ type: 'freeform_promote', judgment, applied: true, result, health: guarded.health })
       if (rolledBackDrafts[judgment.path]) {
         delete rolledBackDrafts[judgment.path]
-        try { writeRolledBack(root, rolledBackDrafts) } catch {}
+        persistGuard()
       }
     }
     drafts.unreached = candidates.length - drafts.judged
@@ -603,6 +607,7 @@ export async function runSidekick(root, {
     pulse = runLivingLoopPulse(root, {
       seedProposals: seedProposals && actions.some((a) => a.type === 'structural_link' && !a.applied),
       runEvals: false,
+      aborted: restoreFailure ? 'restore-failed' : null,
       writeInbox: true,
       writePulseFile: true,
       maxProposals: 3,
@@ -620,6 +625,7 @@ export async function runSidekick(root, {
     apply_freeform: applyFreeform,
     ok: postValidate.ok && !restoreFailure,
     ...(restoreFailure ? { aborted: 'restore-failed', restore_failure: restoreFailure } : {}),
+    ...(retryGuardError ? { retry_guard_error: retryGuardError } : {}),
     autonomy: autonomyModel(),
     freeform_budget: freeformDailyBudget(),
     counts: {
