@@ -26,10 +26,12 @@ import {
   readRaw,
   reviewGate,
   sha256,
+  oneLine,
 } from './promotion-judge.mjs'
 import { bumpMetrics } from './harvest.mjs'
 import { askJev, noul } from './typesafe-judge.mjs'
-import { buildManifest, createdDate, listStagedMarkdown, queryVault, validateVault } from './vault.mjs'
+import { buildManifest, createdDate, invalidateManifest, listStagedMarkdown, queryVault, validateVault } from './vault.mjs'
+import { writeChecked } from './write-journal.mjs'
 import { parseMarkdownText } from './frontmatter.mjs'
 
 function stateDir() {
@@ -44,6 +46,97 @@ function atomicJson(file, value) {
   const temporary = `${file}.${process.pid}.tmp`
   fs.writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 })
   fs.renameSync(temporary, file)
+}
+
+const SNAPSHOT_DIRS = ['kb', 'ref', 'docs/inbox']
+const GUARD_TTL_MS = 7 * 24 * 60 * 60 * 1000
+
+function snapshotVault(root) {
+  const files = new Map()
+  for (const dir of SNAPSHOT_DIRS) {
+    let names = []
+    try { names = fs.readdirSync(path.join(root, dir), { recursive: true }) } catch { continue }
+    for (const name of names) {
+      const file = path.join(root, dir, name)
+      try {
+        const stat = fs.statSync(file)
+        if (stat.isFile()) files.set(file, { bytes: fs.readFileSync(file), mode: stat.mode & 0o777 })
+      } catch {}
+    }
+  }
+  return files
+}
+
+const sameBytes = (a, b) => a !== undefined && b !== undefined && a.bytes.equals(b.bytes)
+
+function restoreVault(root, before, after) {
+  const current = snapshotVault(root)
+  const relative = (file) => path.relative(root, file)
+  const created = [...after.keys()].filter((file) => !before.has(file))
+  const rewritten = [...before.keys()].filter((file) => !sameBytes(before.get(file), after.get(file)))
+  for (const file of created) {
+    if (current.has(file) && !sameBytes(current.get(file), after.get(file))) throw new Error(`restore conflict: ${relative(file)} changed after the action`)
+  }
+  for (const file of rewritten) {
+    const now = current.get(file)
+    if (after.has(file) ? !sameBytes(now, after.get(file)) : now !== undefined) throw new Error(`restore conflict: ${relative(file)} changed after the action`)
+  }
+  for (const file of created) fs.rmSync(file, { force: true })
+  for (const file of rewritten) {
+    const original = before.get(file)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    if (!writeChecked(file, after.has(file) ? after.get(file).bytes : null, original.bytes)) throw new Error(`restore conflict: ${relative(file)} changed during the restore`)
+    fs.chmodSync(file, original.mode)
+  }
+  invalidateManifest(root)
+}
+
+/** Test seam: `afterApply` runs between the post-apply snapshot and the health check. */
+export const hooks = { afterApply: null }
+
+function applyGuarded(root, apply) {
+  const before = snapshotVault(root)
+  let result
+  let thrown = null
+  try { result = apply() } catch (error) { thrown = error }
+  const after = snapshotVault(root)
+  hooks.afterApply?.()
+  const health = thrown ? null : postApplyHealth(root)
+  if (health?.ok) return { result, health, rolledBack: false }
+  const error = oneLine(thrown ? thrown.message : health.first_error)
+  try {
+    restoreVault(root, before, after)
+  } catch (failure) {
+    return { result, health, error, rolledBack: true, restoreError: oneLine(failure.message) }
+  }
+  return { result, health, error, rolledBack: true, restored: postApplyHealth(root) }
+}
+
+function rolledBackAction(action, guarded) {
+  const { health, restored, error, restoreError } = guarded
+  return { ...action, applied: false, rolled_back: true, error, health, ...(restoreError ? { restore_error: restoreError } : { restored_health: restored }) }
+}
+
+function rollbackFile() {
+  return path.join(stateDir(), 'sidekick', 'rolled-back.json')
+}
+
+function readRolledBack() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(rollbackFile(), 'utf8'))
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+  } catch { return {} }
+}
+
+function writeRolledBack(root, entries) {
+  const kept = Object.fromEntries(Object.entries(entries).filter(([draft]) => fs.existsSync(path.join(root, draft))))
+  ensureDir(path.dirname(rollbackFile()))
+  atomicJson(rollbackFile(), kept)
+}
+
+function guardActive(entry, digest) {
+  const age = Date.now() - Date.parse(entry?.at)
+  return Boolean(entry) && typeof entry === 'object' && entry.sha256 === digest && Number.isFinite(age) && age < GUARD_TTL_MS
 }
 
 /**
@@ -184,6 +277,7 @@ export async function runSidekick(root, {
   const rejected = []
   const quarantined = []
   const reviewRequired = []
+  let restoreFailure = null
   const applyAny = applyStructural || applyFreeform
 
   const preValidate = validateVault(root, { strict: true })
@@ -210,7 +304,7 @@ export async function runSidekick(root, {
 
   // 1) Structural co-occurrence gaps
   for (const gap of graphLint.co_occurrence_gaps || []) {
-    if (actions.length >= maxActions) break
+    if (actions.length >= maxActions || restoreFailure) break
     const judgment = judgeStructuralLink(root, {
       sourcePath: gap.source,
       targetPath: gap.target,
@@ -234,16 +328,20 @@ export async function runSidekick(root, {
       actions.push({ ...planned, applied: false })
       continue
     }
-    const results = planned.edits.map((edit) => applyStructuralWikilink(root, edit.path, edit.link))
-    const health = postApplyHealth(root)
+    const guarded = applyGuarded(root, () => planned.edits.map((edit) => applyStructuralWikilink(root, edit.path, edit.link)))
+    if (guarded.rolledBack) {
+      actions.push(rolledBackAction(planned, guarded))
+      if (guarded.restoreError) restoreFailure = guarded.restoreError
+      if (guarded.restoreError || !guarded.restored.ok) break
+      continue
+    }
     writeOracleAudit(judgment.reason, { kind: 'structural_link', source: gap.source, target: gap.target })
-    actions.push({ ...planned, applied: true, results, health })
-    if (!health.ok) break
+    actions.push({ ...planned, applied: true, results: guarded.result, health: guarded.health })
   }
 
   // 2) Stale dependency → successor wikilink
   for (const item of graphLint.stale_invalidations || []) {
-    if (actions.length >= maxActions) break
+    if (actions.length >= maxActions || restoreFailure) break
     const judgment = judgeStaleSuccessor(root, {
       verifiedPath: item.verified_note,
       stalePath: item.stale_dependency,
@@ -256,17 +354,21 @@ export async function runSidekick(root, {
       actions.push({ type: 'stale_successor', judgment, applied: false })
       continue
     }
-    const result = applyStructuralWikilink(root, judgment.source, judgment.successor)
-    const health = postApplyHealth(root)
+    const guarded = applyGuarded(root, () => applyStructuralWikilink(root, judgment.source, judgment.successor))
+    if (guarded.rolledBack) {
+      actions.push(rolledBackAction({ type: 'stale_successor', judgment }, guarded))
+      if (guarded.restoreError) restoreFailure = guarded.restoreError
+      if (guarded.restoreError || !guarded.restored.ok) break
+      continue
+    }
     writeOracleAudit(judgment.reason, { kind: 'stale_successor', source: judgment.source, target: judgment.successor })
-    actions.push({ type: 'stale_successor', judgment, applied: true, result, health })
-    if (!health.ok) break
+    actions.push({ type: 'stale_successor', judgment, applied: true, result: guarded.result, health: guarded.health })
   }
 
   // 3) Missing index entries for active notes
   let indexRaw = fs.readFileSync(path.join(root, 'kb/_index.md'), 'utf8')
   for (const note of buildManifest(root, false, { fresh: true })) {
-    if (actions.length >= maxActions) break
+    if (actions.length >= maxActions || restoreFailure) break
     if (!note.path.startsWith('kb/') || note.path === 'kb/_index.md') continue
     if (!['verified', 'accepted'].includes(note.status)) continue
     if (indexRaw.includes(`[[${note.basename}]]`)) continue
@@ -279,16 +381,21 @@ export async function runSidekick(root, {
       actions.push({ type: 'index_entry', judgment, applied: false })
       continue
     }
-    const result = applyIndexEntry(root, note.basename)
-    if (result.changed) indexRaw += `[[${note.basename}]]`
-    const health = postApplyHealth(root)
+    const guarded = applyGuarded(root, () => applyIndexEntry(root, note.basename))
+    if (guarded.rolledBack) {
+      actions.push(rolledBackAction({ type: 'index_entry', judgment }, guarded))
+      if (guarded.restoreError) restoreFailure = guarded.restoreError
+      if (guarded.restoreError || !guarded.restored.ok) break
+      continue
+    }
+    if (guarded.result.changed) indexRaw += `[[${note.basename}]]`
     writeOracleAudit(judgment.reason, { kind: 'index_entry', path: note.path })
-    actions.push({ type: 'index_entry', judgment, applied: true, result, health })
-    if (!health.ok) break
+    actions.push({ type: 'index_entry', judgment, applied: true, result: guarded.result, health: guarded.health })
   }
 
   // 4) Freeform inbox promote (oracle + daily budget)
   let freeformApplied = 0
+  const rolledBackDrafts = readRolledBack()
   let remaining = budget.remaining
   const drafts = { judged: 0, promoted: 0, would_promote: 0, expired: 0, would_expire: 0, kept: 0, unreached: 0, noop: 0, kept_by_reason: {} }
   const expired = []
@@ -296,7 +403,7 @@ export async function runSidekick(root, {
   let candidates = []
   let walking = false
   try {
-    const staged = listStagedMarkdown(root)
+    const staged = (restoreFailure ? [] : listStagedMarkdown(root))
       .filter((file) => !file.includes(`${path.sep}processed${path.sep}`))
       .filter((file) => inAutonomousLane(root, file))
     const recordNoop = (judgment) => {
@@ -384,6 +491,16 @@ export async function runSidekick(root, {
         continue
       }
       // auto_apply
+      let draftSha
+      try { draftSha = sha256(readRaw(root, judgment.path)) } catch {
+        keep(['unreadable'])
+        continue
+      }
+      if (guardActive(rolledBackDrafts[judgment.path], draftSha)) {
+        reviewRequired.push({ path: judgment.path, decision: 'review_required', suggested_action: oneLine(`rolled back earlier (${rolledBackDrafts[judgment.path].error}); edit the draft, it is skipped until its content changes or 7 days pass`, 400) })
+        keep(['rolled_back'])
+        continue
+      }
       if (!freeformWrites) {
         actions.push({ type: 'freeform_promote', judgment, applied: false })
         drafts.would_promote += 1
@@ -391,7 +508,19 @@ export async function runSidekick(root, {
         walkRemaining -= 1
         continue
       }
-      const result = applyFreeformPromote(root, judgment)
+      const guarded = applyGuarded(root, () => applyFreeformPromote(root, judgment))
+      const result = guarded.result
+      if (guarded.rolledBack) {
+        if (guarded.restored?.ok) {
+          rolledBackDrafts[judgment.path] = { sha256: draftSha, error: guarded.error, at: new Date().toISOString() }
+          writeRolledBack(root, rolledBackDrafts)
+        }
+        actions.push(rolledBackAction({ type: 'freeform_promote', judgment }, guarded))
+        keep(['rolled_back'])
+        if (guarded.restoreError) restoreFailure = guarded.restoreError
+        if (guarded.restoreError || !guarded.restored.ok) break
+        continue
+      }
       if (!result.ok) {
         rejected.push({ ...judgment, apply_error: result.error })
         keep(['apply_failed'])
@@ -404,10 +533,12 @@ export async function runSidekick(root, {
       freeformApplied += 1
       drafts.promoted += 1
       if (judgment.session_origin) bumpMetrics(null, { promoted: 1 })
-      const health = postApplyHealth(root)
       writeOracleAudit(judgment.reason, { kind: 'freeform_promote', path: result.path })
-      actions.push({ type: 'freeform_promote', judgment, applied: true, result, health })
-      if (!health.ok) break
+      actions.push({ type: 'freeform_promote', judgment, applied: true, result, health: guarded.health })
+      if (rolledBackDrafts[judgment.path]) {
+        delete rolledBackDrafts[judgment.path]
+        try { writeRolledBack(root, rolledBackDrafts) } catch {}
+      }
     }
     drafts.unreached = candidates.length - drafts.judged
   } catch (error) {
@@ -479,12 +610,14 @@ export async function runSidekick(root, {
     dry_run: dryRun || !applyAny,
     apply_structural: applyStructural,
     apply_freeform: applyFreeform,
-    ok: postValidate.ok,
+    ok: postValidate.ok && !restoreFailure,
+    ...(restoreFailure ? { aborted: 'restore-failed', restore_failure: restoreFailure } : {}),
     autonomy: autonomyModel(),
     freeform_budget: freeformDailyBudget(),
     counts: {
       actions: actions.length,
       applied: actions.filter((item) => item.applied).length,
+      rolled_back: actions.filter((item) => item.rolled_back).length,
       noop: noops.length,
       rejected: rejected.length,
       quarantined: quarantined.length,
@@ -504,7 +637,7 @@ export async function runSidekick(root, {
       pending_reviews: pulse.living_loop?.pending_reviews,
       generated_at: pulse.generated_at,
     } : null,
-    next: buildSidekickNext(actions, quarantined, postValidate.ok, applyFreeform),
+    next: buildSidekickNext(actions, quarantined, postValidate.ok, applyFreeform, restoreFailure),
   }
 
   try {
@@ -577,11 +710,16 @@ function writeOracleAudit(reason, meta) {
   if (!fs.existsSync(file)) atomicJson(file, payload)
 }
 
-function buildSidekickNext(actions, quarantined, validationOk, applyFreeform) {
+function buildSidekickNext(actions, quarantined, validationOk, applyFreeform, restoreFailure) {
   const next = []
+  if (restoreFailure) next.push(`Undo failed, vault left as is: ${restoreFailure} — resolve by hand before the next apply`)
   if (!validationOk) next.push('Validation red after run — inspect errors before next apply')
   const applied = actions.filter((item) => item.applied).length
   if (applied) next.push(`Applied ${applied} action(s); retrieval/graph will refresh on next query`)
+  for (const item of actions.filter((entry) => entry.rolled_back)) {
+    const subject = oneLine(item.judgment?.path || item.judgment?.source || item.judgment?.class || item.type)
+    next.push(`Rolled back ${item.type} ${subject}: ${item.error} — fix the source before the next apply`)
+  }
   if (quarantined.length) {
     next.push(`${quarantined.length} inbox candidate(s) partial-ready (missing oracle) — leave staged`)
   }

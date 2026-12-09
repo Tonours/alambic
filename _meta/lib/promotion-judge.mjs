@@ -715,11 +715,16 @@ export function applyIndexEntry(root, basename) {
   return { ok: true, path: 'kb/_index.md', changed: true, basename }
 }
 
+export function oneLine(text, max = 200) {
+  return String(text ?? '').replace(/[\u0000-\u001f\u007f-\u009f\s]+/g, ' ').trim().slice(0, max)
+}
+
 export function postApplyHealth(root) {
   const report = validateVault(root, { strict: true })
   return {
     ok: report.ok,
     errors: report.errors?.length || 0,
+    first_error: report.errors?.[0] ? oneLine(`${report.errors[0].file}: ${report.errors[0].message}`) : null,
     notes: report.notes,
   }
 }
