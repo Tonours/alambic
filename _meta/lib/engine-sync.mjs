@@ -264,6 +264,17 @@ const sync = (root, { from, overwriteLocal, caseInsensitive = detectCaseInsensit
     const key = caseInsensitive ? Object.keys(previous.files).find((entry) => samePath(entry, relative, true)) : undefined
     return key ? previous.files[key] : undefined
   }
+  if (previous) {
+    const collisions = []
+    for (const [relative, { buffer }] of incoming) {
+      if (lockedFor(relative)) continue
+      const actual = describeFile(root, relative)
+      if (!actual.missing && actual.sha256 !== sha256(buffer)) collisions.push(relative)
+    }
+    if (collisions.length) {
+      throw new Refusal([`refusing to sync, files not owned by the engine lock differ from the source (--overwrite-local does not apply; move or delete them):`, ...collisions.map((entry) => `  - ${entry}`)].join('\n'))
+    }
+  }
   const conflicts = []
   if (!overwriteLocal) {
     if (!previous) conflicts.push('first sync: no engine lock in this vault')

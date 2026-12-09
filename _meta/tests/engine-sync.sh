@@ -308,6 +308,45 @@ expect_status 0 "case-only rename on a case-insensitive filesystem" env ALAMBIC_
 [ "$(lock_field '"_meta/lib/foo.mjs" in l.files && !("_meta/lib/Foo.mjs" in l.files)')" = true ] || fail "lock not truthful after a case-only rename: $(lock_field 'Object.keys(l.files).join(",")')"
 expect_status 0 "check after the case-only rename" sync --check --from "$SRC"
 
+printf 'upstream wrapper\n' >"$SRC/_meta/own-wrapper.sh"
+printf 'same bytes\n' >"$SRC/_meta/own-same.txt"
+printf 'alpha v3\n' >"$SRC/_meta/a.txt"
+commit_source eight
+printf 'vault wrapper\n' >"$VAULT/_meta/own-wrapper.sh"
+printf 'same bytes\n' >"$VAULT/_meta/own-same.txt"
+a_before="$(cat "$VAULT/_meta/a.txt")"
+commit_before="$(lock_field 'l.commit')"
+assert_untouched() {
+  [ "$(cat "$VAULT/_meta/a.txt")" = "$a_before" ] || fail "$1: an owned file was written"
+  [ "$(lock_field 'l.commit')" = "$commit_before" ] || fail "$1: the lock moved"
+  [ -z "$(find "$VAULT" -name '*.sync-*' -not -path '*/node_modules/*')" ] || fail "$1: temp files left behind"
+  [ "$(cat "$VAULT/_meta/own-wrapper.sh")" = "vault wrapper" ] || fail "$1: unowned meta file was overwritten"
+  [ "$(lock_field '"_meta/own-wrapper.sh" in l.files || "_meta/own-same.txt" in l.files')" = false ] || fail "$1: unowned file recorded in the lock"
+}
+expect_status 1 "unowned meta file with different bytes" sync --from "$SRC"
+expect_err "unowned meta file with different bytes" "_meta/own-wrapper.sh"
+assert_untouched "plain sync"
+expect_status 1 "unowned meta file with different bytes, overwrite-local" sync --from "$SRC" --overwrite-local
+expect_err "unowned meta file with different bytes, overwrite-local" "_meta/own-wrapper.sh"
+expect_err "unowned meta file with different bytes, overwrite-local" "does not apply"
+assert_untouched "overwrite-local sync"
+rm "$VAULT/_meta/own-wrapper.sh"
+expect_status 0 "sync once the collision is gone" sync --from "$SRC"
+[ "$(cat "$VAULT/_meta/own-wrapper.sh")" = "upstream wrapper" ] || fail "file not copied once free"
+[ "$(lock_field '"_meta/own-same.txt" in l.files')" = true ] || fail "unowned file with equal bytes not adopted"
+
+cp "$VAULT/_meta/engine.lock.json" "$TEMP/lock-before-extra.json"
+cp "$VAULT/package.json" "$TEMP/package-before.json"
+node -e 'const f=process.argv[1];const l=JSON.parse(fs.readFileSync(f));delete l.files["package.json"];fs.writeFileSync(f,JSON.stringify(l))' "$VAULT/_meta/engine.lock.json"
+printf '{"name":"vault-own"}\n' >"$VAULT/package.json"
+printf '{"name":"x2"}\n' >"$SRC/package.json"
+commit_source nine
+expect_status 1 "unowned package.json with different bytes" sync --from "$SRC" --overwrite-local
+expect_err "unowned package.json with different bytes" "package.json"
+[ "$(cat "$VAULT/package.json")" = '{"name":"vault-own"}' ] || fail "unowned package.json was overwritten"
+cp "$TEMP/lock-before-extra.json" "$VAULT/_meta/engine.lock.json"
+cp "$TEMP/package-before.json" "$VAULT/package.json"
+
 expect_status 2 "unknown option" sync --bogus
 expect_status 1 "check without lock" "$TEMP/source/_meta/engine-sync.sh" --check
 
