@@ -58,8 +58,9 @@ it is safe: unchanged items stay untouched.
   behind, emptied.
 - Setup bakes in the absolute Node path, through Homebrew's `opt/` link when
   Node comes from a Cellar. After a Node upgrade that moves the binary,
-  `doctor` reports items as `outdated`; rerun `_meta/alambic setup --yes`
-  (add `--mcp` to refresh a previously registered MCP).
+  `doctor` reports items as `outdated`; rerun `_meta/alambic setup --yes`.
+  A rerun also refreshes every MCP entry setup recorded, from the running
+  engine; an entry you edited is kept and reported as a warning.
 
 Per-agent notes and the hook templates live in `_meta/harness/`.
 
@@ -67,8 +68,9 @@ Per-agent notes and the hook templates live in `_meta/harness/`.
 
 Each live agent session can launch its own configured stdio MCP process.
 Installing the skill and CLI is sufficient for on-demand vault access;
-`setup` now leaves MCP unchecked by default. `--no-mcp` also skips it and
-does not remove an existing registration.
+`setup` leaves MCP unchecked by default, so a first install adds none. Once
+registered, a rerun refreshes the recorded entries; `--no-mcp` leaves them as
+they are and does not remove them.
 
 ```bash
 # Private to a coding project; skill/CLI still point to this vault.

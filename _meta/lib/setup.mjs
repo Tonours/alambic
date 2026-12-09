@@ -82,7 +82,7 @@ export function detectHarnesses(env, paths = resolvePaths(env)) {
 }
 
 export function parseSetupArgs(argv) {
-  const options = { mode: 'install', yes: false, dryRun: false, json: false, harness: null, name: null, vault: null, mcpScope: null, mcpProject: null, onlyMcp: false, schedule: DEFAULT_SCHEDULE, nightlyClone: false, components: { skill: true, mcp: false, shim: true, hook: false, harvest: false, schedule: false } }
+  const options = { mode: 'install', yes: false, dryRun: false, json: false, harness: null, name: null, vault: null, mcpScope: null, mcpProject: null, onlyMcp: false, noMcp: false, schedule: DEFAULT_SCHEDULE, nightlyClone: false, components: { skill: true, mcp: false, shim: true, hook: false, harvest: false, schedule: false } }
   const rest = [...argv]
   while (rest.length) {
     const arg = rest.shift()
@@ -100,7 +100,10 @@ export function parseSetupArgs(argv) {
     else if (arg === '--nightly-clone') options.nightlyClone = true
     else if (arg === '--no-skill') options.components.skill = false
     else if (arg === '--mcp') options.components.mcp = true
-    else if (arg === '--no-mcp') options.components.mcp = false
+    else if (arg === '--no-mcp') {
+      options.components.mcp = false
+      options.noMcp = true
+    }
     else if (arg === '--only-mcp') options.onlyMcp = true
     else if (arg === '--mcp-scope' || arg === '--mcp-project' || arg.startsWith('--mcp-scope=') || arg.startsWith('--mcp-project=')) {
       const flag = arg.split('=')[0]
@@ -528,7 +531,7 @@ export function desiredItems(context, selection) {
     const shared = harnesses.filter((harness) => harness !== 'claude')
     if (shared.length) items.push({ id: 'agents:skill', harnesses: shared, kind: 'skill', type: 'file', target: path.join(paths.agentsSkills, `${handle}/SKILL.md`), content, mode: 0o644 })
   }
-  if (components.mcp) {
+  if (components.mcp || selection.recordedMcpOnly) {
     for (const harness of harnesses.filter((item) => MCP_HARNESSES.includes(item))) {
       if (selection.recordedMcpOnly && !context.manifest.items.some((item) => item.id === `${harness}:mcp`)) continue
       if (harness === 'claude' || harness === 'codex') {
@@ -577,6 +580,7 @@ export function desiredItems(context, selection) {
       }
     }
   }
+  if (!components.mcp) for (const item of items) if (item.kind === 'mcp') item.implicit = true
   for (const item of items) item.fingerprint = item.type === 'file' ? sha256(item.content) : fingerprint(item.value)
   return items
 }
@@ -660,7 +664,7 @@ export function planSetup(context, selection) {
   const recorded = new Map(context.manifest.items.map((item) => [item.id, item]))
   const actions = desiredItems(context, selection).map((item) => planItem(context, item, recorded.get(item.id)))
   for (const item of context.manifest.items) if (RETIRED_ITEMS.has(item.id)) actions.push({ ...item, status: 'retire' })
-  const warnings = []
+  const warnings = actions.filter((action) => action.implicit && ['collision', 'refuse'].includes(action.status)).map((action) => `${action.id}: ${action.status === 'refuse' ? 'refused' : 'collision'} (${action.reason}); recorded entry left as is`)
   if (selection.components.shim && !String(context.env.PATH || '').split(path.delimiter).includes(context.paths.binDir)) warnings.push(`${context.paths.binDir} is not on PATH; add it to use the \`${context.handle}\` command`)
   if (selection.components.hook && selection.harnesses.includes('codex')) {
     const codex = findBinary('codex', context.env)
@@ -1124,7 +1128,7 @@ export async function runSetup({ vault, args, env = process.env, stdin = process
     return report.items.some((item) => ['kept', 'failed', 'changed-during-setup'].includes(item.result)) ? 1 : 0
   }
 
-  let selection = { harnesses: selectHarnesses(options.harness, detection), components: { ...options.components }, schedule: options.schedule, clone: options.nightlyClone, mcpScope: options.mcpScope, mcpProject: options.mcpProject }
+  let selection = { harnesses: selectHarnesses(options.harness, detection), components: { ...options.components }, schedule: options.schedule, clone: options.nightlyClone, mcpScope: options.mcpScope, mcpProject: options.mcpProject, recordedMcpOnly: !options.components.mcp && !options.noMcp }
   const interactive = tty && !options.yes && !options.dryRun && !options.json
   if (interactive) {
     const { runPicker } = await import('./checkbox.mjs')
@@ -1139,7 +1143,11 @@ export async function runSetup({ vault, args, env = process.env, stdin = process
   if ((options.mcpScope || options.mcpProject) && (!selection.harnesses.includes('claude') || !selection.components.mcp)) throw new Error('--mcp-scope and --mcp-project need the Claude MCP component selected')
   const dryRun = options.dryRun || (!interactive && !options.yes)
   const plan = planSetup(context, selection)
+  if (selection.recordedMcpOnly && !options.harness) {
+    for (const item of context.manifest.items) if (item.kind === 'mcp' && !item.harnesses.some((harness) => selection.harnesses.includes(harness))) plan.warnings.push(`${item.id}: harness not detected; recorded MCP entry not refreshed (pass --harness ${item.harnesses.join(',')} to include it)`)
+  }
   const report = dryRun ? plan : applySetup(context, plan)
+  if (!dryRun) for (const action of report.actions) if (action.implicit && ['failed', 'changed-during-setup'].includes(action.result)) report.warnings.push(`${action.id}: ${action.result}${action.reason ? ` (${action.reason})` : ''}; recorded entry left as is`)
   if (options.json) print({ mode: dryRun ? 'dry-run' : 'apply', vault: context.vault, ...(context.name ? { name: context.name, engine: context.engine } : {}), node: context.node, selection, warnings: report.warnings, actions: report.actions.map(publicAction), ...(report.backups ? { backups: report.backups } : {}) })
   else {
     const lines = [`${context.handle} setup: ${dryRun ? 'dry-run' : 'applied'}`, `vault: ${context.vault}`, ...(context.name ? [`engine: ${context.engine}`] : []), `node: ${context.node}`, `harnesses: ${selection.harnesses.join(', ') || 'none'}`]
@@ -1151,6 +1159,6 @@ export async function runSetup({ vault, args, env = process.env, stdin = process
     if (dryRun && !options.dryRun) lines.push(tty ? 'next: rerun with --yes to apply' : 'not a TTY: dry-run only; rerun with --yes to apply')
     print(lines.join('\n'))
   }
-  const bad = report.actions.some((action) => ['collision', 'refuse'].includes(action.status) || ['failed', 'changed-during-setup'].includes(action.result))
+  const bad = report.actions.some((action) => !action.implicit && (['collision', 'refuse'].includes(action.status) || ['failed', 'changed-during-setup'].includes(action.result)))
   return bad ? 1 : 0
 }
