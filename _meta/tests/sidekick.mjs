@@ -1098,6 +1098,40 @@ try {
     strict.deepEqual(second.expired, ['docs/inbox/ai/dead.md'])
     strict.equal(present(vault, 'docs/inbox/ai/k.md'), true)
   }
+
+  {
+    const vault = makeExpiryVault()
+    for (const side of ['north', 'south']) fs.writeFileSync(path.join(vault, `kb/${side}-pair.md`), `---\ntype: finding\nstatus: verified\nsummary: "The ${side} pair fixture note for the undo report tests"\nsources:\n  - "https://docs.example.org/${side}-pair"\ncreated: 2026-09-01\nupdated: 2026-09-01\ntags:\n  - pairing\n  - sharing\n  - tokens\n---\n\n# ${side} pair\n\n${`The ${side} pair note shares two tags with its sibling and no link. `.repeat(4).trim()}\n`)
+    fs.appendFileSync(path.join(vault, 'kb/_index.md'), '- [[north-pair]]\n- [[south-pair]]\n')
+    for (const name of ['u1', 'u2']) writeDraft(vault, `${name}.md`, { created: isoAgo(1) })
+    writeBudget(3)
+    hooks.afterApply = () => {
+      fs.writeFileSync(path.join(vault, 'kb/stray-red.md'), 'no frontmatter\n')
+      fs.appendFileSync(path.join(vault, 'kb/north-pair.md'), '\nconcurrent edit\n')
+    }
+    let failed
+    try { failed = await runSidekick(vault, { dryRun: false, applyStructural: true, applyFreeform: true, seedProposals: false, writePulse: true }) } finally { hooks.afterApply = null }
+    strict.equal(failed.aborted, 'restore-failed', JSON.stringify(failed.actions.map((item) => item.type)))
+    strict.equal(failed.ok, false)
+    strict.equal(failed.freeform.unreached, 2, 'drafts never judged after a restore failure are counted')
+    strict.equal(failed.pulse.hygiene_ready, false, 'a restore failure is not recorded as a passing pulse')
+    const recorded = JSON.parse(fs.readFileSync(path.join(vault, '_meta/loop-pulse.latest.json'), 'utf8'))
+    strict.equal(recorded.aborted, 'restore-failed', 'the pulse names the aborted run')
+    strict.equal(recorded.checklist.hygiene_ready, false)
+  }
+
+  {
+    const vault = makeExpiryVault()
+    writeDraft(vault, 'broken.md', { created: isoAgo(1), raw: null, body: `${draftBody}\n\n## Related\n\n- [[vanished-note]]` })
+    writeBudget(3)
+    fs.mkdirSync(path.join(alambicStateDir(), 'sidekick', 'rolled-back.json'), { recursive: true })
+    const report = await walk(vault)
+    const action = report.actions.find((item) => item.judgment?.path === 'docs/inbox/ai/broken.md')
+    strict.equal(action?.rolled_back, true, JSON.stringify(report.freeform))
+    strict.equal(report.ok, true)
+    strict.equal(typeof report.retry_guard_error, 'string', 'a retry guard that could not be written is reported')
+    fs.rmSync(path.join(alambicStateDir(), 'sidekick', 'rolled-back.json'), { recursive: true })
+  }
 } finally {
   for (const vault of expiryVaults) fs.rmSync(vault, { recursive: true, force: true })
 }

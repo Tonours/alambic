@@ -46,6 +46,7 @@ export function runLivingLoopPulse(root, {
   runEvals = false,
   writeInbox = false,
   writePulseFile = true,
+  aborted = null,
   maxProposals = MAX_SEEDED_PROPOSALS,
 } = {}) {
   const started = new Date().toISOString()
@@ -109,6 +110,7 @@ export function runLivingLoopPulse(root, {
   const pulse = {
     version: 1,
     kind: 'living-loop-pulse',
+    ...(aborted ? { aborted } : {}),
     generated_at: started,
     root,
     validation: { ok: validation.ok, notes: validation.notes, errors: validation.errors?.length || 0 },
@@ -153,7 +155,7 @@ export function runLivingLoopPulse(root, {
       class_b: 'disabled',
       apply_still_disabled: true,
       // Hygiene can be CI-owned; human supervision cannot.
-      hygiene_ready: Boolean(validation.ok && lint.ok && !graphError && (evalReport ? evalReport.ok : true)),
+      hygiene_ready: Boolean(!aborted && validation.ok && lint.ok && !graphError && (evalReport ? evalReport.ok : true)),
       supervision_ready: humanReviewNames.length >= 20 && humanFeedbackTotal >= 10 && pending.length === 0,
     },
     next_actions: buildNextActions({ pending, reviewNames: humanReviewNames, humanFeedbackTotal, seeded, graphLint }),
