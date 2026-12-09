@@ -16,6 +16,7 @@ import {
   oneLine,
 } from '../lib/promotion-judge.mjs'
 import { alambicStateDir } from '../lib/state-dir.mjs'
+import { digest, moveChecked, writeTrace } from '../lib/write-journal.mjs'
 import { buildOracleReadyDraft } from '../lib/attention/compile.mjs'
 import { dedupeCanChange, hooks, isNoop, runSidekick, semanticDedupe } from '../lib/sidekick.mjs'
 
@@ -914,6 +915,70 @@ ${'Moraine boulders accumulate cosmogenic nuclides so exposure ages follow from 
     assert(fs.readFileSync(indexFile, 'utf8') === indexBefore, 'the index swapped before the backup failed is undone')
     assert(!fs.existsSync(path.join(undoVault, 'kb/tufa-tower-carbonate-growth.md')), 'the note written before the backup failed is undone')
     fs.rmSync(backedUp.file, { force: true })
+
+    const realLink = fs.linkSync
+    const foreign = path.join(undoVault, 'kb/ria-estuary-mixing.md')
+    const lostStray = path.join(undoVault, 'kb/stray-lost-race.md')
+    const lost = await untraced('w-lost-race-draft', 'Ria estuary mixing', 'Ria estuary mixing follows tidal flushing of drowned river valleys', 'Tidal flushing mixes fresh and salt water in drowned river valley estuaries.', () => {
+      fs.linkSync = (from, to) => {
+        if (String(to).endsWith('kb/ria-estuary-mixing.md')) fs.writeFileSync(to, 'written by another process\n')
+        return realLink(from, to)
+      }
+      return () => {
+        fs.linkSync = realLink
+        if (!fs.existsSync(lostStray)) fs.writeFileSync(lostStray, 'no frontmatter\n')
+      }
+    })
+    assert(lost.action?.rolled_back === true, `the lost race leaves the action red: ${JSON.stringify(lost.action?.error)}`)
+    assert(fs.existsSync(foreign) && fs.readFileSync(foreign, 'utf8') === 'written by another process\n', 'a file another writer created is not undone')
+    fs.rmSync(foreign, { force: true })
+    fs.rmSync(lostStray, { force: true })
+    fs.rmSync(lost.file, { force: true })
+
+    const swapLink = async (name, title, summary, body, onLink) => {
+      const swapped = await untraced(name, title, summary, body, () => {
+        fs.linkSync = (from, to) => {
+          if (String(to).endsWith('kb/_index.md') && String(from).endsWith('.tmp')) onLink(to)
+          return realLink(from, to)
+        }
+        return () => { fs.linkSync = realLink }
+      })
+      fs.rmSync(swapped.file, { force: true })
+      return swapped.action
+    }
+
+    const denied = await swapLink('w-denied-draft', 'Esker sinuous ridge deposition', 'Esker sinuous ridge deposition follows subglacial meltwater channels carrying sorted gravel', 'Eskers record sorted gravel laid down by subglacial meltwater channels.', () => {
+      const error = new Error('EACCES: permission denied')
+      error.code = 'EACCES'
+      throw error
+    })
+    assert(denied?.rolled_back === true && /EACCES/.test(denied.error), `a swap whose link is denied reports the error: ${JSON.stringify(denied?.error)}`)
+    assert(fs.existsSync(indexFile) && fs.readFileSync(indexFile, 'utf8') === indexBefore, 'a swap whose link is denied leaves the original note in place')
+    assert(!fs.existsSync(path.join(undoVault, 'kb/esker-sinuous-ridge-deposition.md')), 'the note written before the denied swap is undone')
+
+    const stolen = await swapLink('w-stolen-draft', 'Moraine ridge boulder lag', 'Moraine ridge boulder lag accumulates where glacier margins stall for centuries', 'Boulder lag concentrates along stalled glacier margins over centuries.', (to) => fs.writeFileSync(to, 'written by another process\n'))
+    const kept = /the original is kept in (\S+)/.exec(stolen?.error || '')?.[1]
+    assert(stolen?.rolled_back === true && kept, `a lost swap race names where the original is kept: ${JSON.stringify(stolen?.error)}`)
+    assert(fs.readFileSync(indexFile, 'utf8') === 'written by another process\n', 'the other writer file survives the undo')
+    assert(kept && fs.readdirSync(kept).some((name) => name.endsWith('-_index.md') && fs.readFileSync(path.join(kept, name), 'utf8') === indexBefore), 'the displaced original is recoverable byte for byte')
+    fs.writeFileSync(indexFile, indexBefore)
+    fs.rmSync(path.join(undoVault, 'kb/moraine-ridge-boulder-lag.md'), { force: true })
+
+    {
+      const moveDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alambic-move-'))
+      const env = { ...process.env, ALAMBIC_STATE_DIR: path.join(moveDir, 'state') }
+      const source = path.join(moveDir, 'source.md')
+      const first = path.join(moveDir, 'first.md')
+      const second = path.join(moveDir, 'second.md')
+      fs.writeFileSync(source, 'moved bytes\n')
+      fs.writeFileSync(first, 'someone else\n')
+      const sink = new Set()
+      writeTrace.sink = sink
+      try { moveChecked(source, [first, second], digest('moved bytes\n'), env) } finally { writeTrace.sink = null }
+      assert(!sink.has(first) && sink.has(second) && sink.has(source), `only the destination that took the move is traced: ${[...sink].map((file) => path.basename(file))}`)
+      assert(fs.readFileSync(first, 'utf8') === 'someone else\n', 'the occupied destination is untouched')
+      fs.rmSync(moveDir, { recursive: true, force: true })
+    }
 
     const conflictDraft = path.join(inbox, 'x-conflict-draft.md')
     fs.writeFileSync(conflictDraft, draft('Peat bog carbon accumulation', 'Peat bog carbon accumulation rates depend on water table depth and temperature', 'vanished-note', 'Peat accumulates carbon where waterlogged conditions slow decay.'))

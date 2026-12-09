@@ -91,10 +91,26 @@ export function displacedDir(file, env = process.env) {
   return gitDisplaced.get(dir)
 }
 
+function putBack(held, file) {
+  try {
+    fs.linkSync(held.reserved, file)
+  } catch (error) {
+    if (error.code === 'EEXIST') throw new Error(`another writer replaced ${path.basename(file)}; the original is kept in ${path.dirname(held.reserved)}`)
+    throw error
+  }
+  fs.unlinkSync(held.reserved)
+}
+
 function swapChecked(file, temporary, expected, dir) {
   const held = reserve(file, expected, dir)
   if (!held) return false
-  fs.linkSync(temporary, file)
+  try {
+    fs.linkSync(temporary, file)
+  } catch (error) {
+    putBack(held, file)
+    throw error
+  }
+  writeTrace.sink?.add(path.resolve(file))
   fs.renameSync(held.reserved, held.backup)
   return true
 }
@@ -103,9 +119,11 @@ export function writeChecked(file, before, after, env = process.env) {
   const expected = before === null ? null : digest(before)
   const temporary = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`
   fs.writeFileSync(temporary, after, 'utf8')
-  writeTrace.sink?.add(path.resolve(file))
   try {
-    if (expected === null) fs.linkSync(temporary, file)
+    if (expected === null) {
+      fs.linkSync(temporary, file)
+      writeTrace.sink?.add(path.resolve(file))
+    }
     else if (!swapChecked(file, temporary, expected, displacedDir(file, env))) return false
   } catch (error) {
     if (error.code === 'EEXIST') return false
@@ -130,16 +148,16 @@ export function writeAll(fd, bytes) {
 export function moveChecked(file, dests, expected, env = process.env, accept = () => true) {
   if (!expected) return null
   const dir = displacedDir(file, env)
-  writeTrace.sink?.add(path.resolve(file))
   const held = reserve(file, expected, dir)
   if (!held) return null
   for (const dest of dests) {
     let ino
-    writeTrace.sink?.add(path.resolve(dest))
     try {
       ino = createExclusive(dest, held.bytes, dir, held.mode)
+      writeTrace.sink?.add(path.resolve(file)).add(path.resolve(dest))
     } catch (error) {
       if (error.code === 'EEXIST') continue
+      writeTrace.sink?.add(path.resolve(dest))
       restore(held.reserved, file)
       throw error
     }
