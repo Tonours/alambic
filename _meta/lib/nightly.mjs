@@ -341,10 +341,10 @@ function runSteps(root, { push, dryRun, env, distiller, journal, report, preflig
   const patterns = leakPatterns(root, env)
   if (!patterns.ok) return { ...report, reason: 'the leak pattern file is configured or present but is not a readable file', commit: null, pushed: false }
   const scan = harvestScan(root, { dryRun, env })
-  report.steps.push({ name: 'harvest-scan', ok: scan.ok, queued: scan.queued.length, ...(scan.error ? { error: scan.error } : {}) })
+  report.steps.push({ name: 'harvest-scan', ok: scan.ok, queued: scan.queued.length, excluded: scan.excluded, excluded_unknown_dir: scan.excluded_unknown_dir, ...(scan.error ? { error: scan.error } : {}) })
   if (resolveDistiller(distiller, env)) {
     const distilled = harvestDistill(root, { distiller, dryRun, env })
-    report.steps.push({ name: 'harvest-distill', ok: distilled.ok, written: distilled.written.length, skipped: distilled.skipped, failed: distilled.failed.length, ...(distilled.failed.length ? { error: distilled.failed[0].error } : {}) })
+    report.steps.push({ name: 'harvest-distill', ok: distilled.ok, written: distilled.written.length, skipped: distilled.skipped, failed: distilled.failed.length, excluded: distilled.excluded, excluded_unknown_dir: distilled.excluded_unknown_dir, ...(distilled.error ? { error: distilled.error } : distilled.failed.length ? { error: distilled.failed[0].error } : {}) })
   } else report.steps.push({ name: 'harvest-distill', ok: true, skipped_reason: 'no distiller' })
   if (env.TYPESAFE_API_KEY && !dryRun) report.steps.push(cliStep(root, 'enrich', ['enrich', '--apply', '--max', '40', '--json'], env))
   else report.steps.push({ name: 'enrich', ok: true, skipped_reason: dryRun ? 'dry-run' : 'no TYPESAFE_API_KEY' })

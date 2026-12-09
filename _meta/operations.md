@@ -301,6 +301,31 @@ distiller gets no `TYPESAFE_API_KEY`, GitHub token or `ALAMBIC_*` variable. An
 entry that fails three times moves, excerpt included, to
 `$STATE/harvest/processed/`; move it back to `harvest/queue/` to retry it.
 
+To keep a project out of the harvest, list its directory in
+`$STATE/harvest/exclude`: one absolute path per line, `#` comments and blank
+lines ignored. A session is skipped when any directory it recorded, resolved
+through symlinks when it exists, is a listed directory or inside one (whole
+path segments, so `/a/work` never matches `/a/work2`). Because a session can
+move between directories, one listed directory anywhere in it excludes the
+whole session. With a non-empty list, a session that records no directory is
+skipped too. `harvest distill` applies the same test to entries queued earlier
+and also skips an entry whose excerpt names a listed directory; skipped entries
+are retired to `processed/` without a model call and without their excerpt or
+directories. Comments are whole lines only: an entry with a trailing comment, a glob
+character (`*?[]{}`) or a control character is malformed, unless it names an
+existing directory (`/srv/work/Proj #1`). An excluded session still advances the
+scan cursor, so removing a directory from the list does not recover its earlier
+messages. On macOS paths are
+compared case-insensitively. If the file exists but cannot be read or holds a
+relative or malformed path,
+`harvest scan` (and the session hook), `harvest distill` and the nightly stop
+before queuing or calling the distiller, and `harvest status` reports the
+error. Scan, distill and nightly reports count `excluded` (all skips) and
+`excluded_unknown_dir` (sessions with no usable directory); `harvest status`
+prints `exclusion_entries`, never the paths. `harvest digest` applies the same
+test: it leaves excluded entries out of the file, keeps them queued (the next
+`harvest distill` retires them) and refuses to write when the list is unusable.
+
 `review --inbox` prints the promotion plan the freeform judge would follow:
 the action (`create`, `update` or `noop`), the target note, the judge's reason
 and the number of bytes the promotion would write to `kb/`, computed by the

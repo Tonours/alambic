@@ -507,6 +507,325 @@ try {
     assert.equal(ocMissing.error, 'opencode session not found')
   }
 
+  const exBase = fs.realpathSync(fs.mkdtempSync(path.join(temp, 'excl-')))
+  const exWork = path.join(exBase, 'work')
+  const exSibling = path.join(exBase, 'work2')
+  const exLink = path.join(exBase, 'link')
+  const exElsewhere = path.join(exBase, 'elsewhere')
+  for (const dir of [path.join(exWork, 'pkg/sub'), path.join(exSibling, 'pkg'), exElsewhere]) fs.mkdirSync(dir, { recursive: true })
+  fs.symlinkSync(exWork, exLink)
+  const exThen = Date.now() - 60 * 60 * 1000
+  const exTexts = [['user', 'Why does the lexical cache break? fix it please'], ['assistant', rich], ['user', 'ok decided, thanks, that fix works now']]
+  const exSql = (value) => `'${String(value).replace(/'/g, "''")}'`
+  let exCases = 0
+  const exCase = (harness, dirs, listed) => {
+    exCases += 1
+    const caseDir = path.join(exBase, `case-${exCases}`)
+    const caseHome = path.join(caseDir, 'home')
+    const caseState = path.join(caseDir, 'state')
+    const caseEnv = { ...env, HOME: caseHome, XDG_DATA_HOME: path.join(caseHome, '.local/share'), MUSE_HOME: path.join(caseHome, 'muse'), OPENCODE_DATA_DIR: path.join(caseHome, 'oc'), CLAUDE_CONFIG_DIR: '', CODEX_HOME: '', PI_CODING_AGENT_DIR: '', ALAMBIC_STATE_DIR: caseState }
+    const lines = (records) => records.map((line) => JSON.stringify(line)).join('\n')
+    const at = (index) => dirs[index] === undefined ? {} : { cwd: dirs[index] }
+    let file
+    if (harness === 'claude') {
+      file = path.join(caseHome, '.claude/projects/-x/c.jsonl')
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(file, lines(exTexts.map(([role, text], index) => ({ type: role, sessionId: 'ex-claude', ...at(index), message: { role, content: text } }))))
+    } else if (harness === 'codex') {
+      file = path.join(caseHome, '.codex/sessions/2026/09/23/rollout-x.jsonl')
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(file, lines([
+        { type: 'session_meta', payload: { session_id: 'ex-codex', ...at(0) } },
+        ...(dirs.length > 1 ? [{ type: 'turn_context', payload: at(1) }] : []),
+        ...exTexts.map(([role, text]) => ({ type: 'response_item', payload: { type: 'message', role, content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }] } })),
+      ]))
+    } else if (harness === 'pi') {
+      file = path.join(caseHome, '.pi/agent/sessions/--x--/p.jsonl')
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(file, lines([
+        ...(dirs.length ? dirs.map((dir) => ({ type: 'session', id: 'ex-pi', cwd: dir })) : [{ type: 'session', id: 'ex-pi' }]),
+        ...exTexts.map(([role, text]) => ({ type: 'message', message: { role, content: [{ type: 'text', text }] } })),
+      ]))
+    } else if (harness === 'muse') {
+      file = path.join(caseHome, 'muse/sessions/2026/10/08/ex-muse/session.jsonl')
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      const fixture = fs.readFileSync(museFixture, 'utf8').trim().split('\n').filter((line) => !line.includes('runtime.session.metadata'))
+      const facts = dirs.map((dir, index) => ({ record_type: 'event', id: `facts-${index}`, sequence: 100 + index, stream: { id: 'ex-muse', kind: 'session' }, payload_type: index % 2 ? 'runtime.session.route_facts' : 'runtime.session.metadata', payload: { record: index % 2 ? { cwd: dir } : { workspace_root: dir } } }))
+      fs.writeFileSync(file, [facts[0], ...fixture.map((line) => JSON.parse(line)), ...facts.slice(1)].filter(Boolean).map((line) => JSON.stringify(line)).join('\n'))
+    } else {
+      fs.mkdirSync(caseEnv.OPENCODE_DATA_DIR, { recursive: true })
+      const message = (id, role, time, data = {}) => `INSERT INTO message VALUES (${exSql(id)}, 'ses_ex', ${time}, ${exSql(JSON.stringify({ role, ...data }))});`
+      const part = (id, messageId, time, text) => `INSERT INTO part VALUES (${exSql(id)}, ${exSql(messageId)}, ${time}, ${exSql(JSON.stringify({ type: 'text', text }))});`
+      const built = spawnSync('sqlite3', [path.join(caseEnv.OPENCODE_DATA_DIR, 'opencode.db')], { encoding: 'utf8', input: [
+        'CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, time_created INTEGER, time_updated INTEGER);',
+        'CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);',
+        'CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, time_created INTEGER, data TEXT);',
+        `INSERT INTO session VALUES ('ses_ex', ${dirs[0] === undefined ? 'NULL' : exSql(dirs[0])}, ${exThen}, ${exThen});`,
+        ...exTexts.flatMap(([role, text], index) => [message(`m${index}`, role, exThen + index, dirs[1] !== undefined && index === 1 ? { path: { cwd: dirs[1] } } : {}), part(`p${index}`, `m${index}`, exThen + index, text)]),
+      ].join('\n') })
+      assert.equal(built.status, 0, built.stderr)
+    }
+    if (file) old(file)
+    fs.mkdirSync(path.join(caseState, 'harvest'), { recursive: true })
+    if (listed !== null) fs.writeFileSync(path.join(caseState, 'harvest/exclude'), listed)
+    const report = harvestLib.harvestScan(vault, { harnesses: [harness], stateDir: caseState, env: caseEnv })
+    return { report, state: caseState, env: caseEnv, file }
+  }
+  const exBlocked = (harness, dirs, listed) => {
+    const { report, state: caseState } = exCase(harness, dirs, listed)
+    assert.equal(report.ok, true, JSON.stringify(report))
+    assert.equal(report.queued.length, 0, `${harness} ${JSON.stringify(dirs)} must not queue: ${JSON.stringify(report)}`)
+    assert.equal(report.excluded, 1, JSON.stringify(report))
+    assert.equal(fs.existsSync(path.join(caseState, 'harvest/queue')), false)
+    return report
+  }
+  const exQueued = (harness, dirs, listed) => {
+    const { report } = exCase(harness, dirs, listed)
+    assert.equal(report.queued.length, 1, `${harness} ${JSON.stringify(dirs)} must queue: ${JSON.stringify(report)}`)
+    assert.equal(report.excluded, 0)
+    return report
+  }
+  const exHarnesses = ['claude', 'codex', 'pi', 'muse', 'opencode']
+  const exList = `# private work\n\n${exWork}\n`
+  for (const harness of exHarnesses) {
+    exQueued(harness, [exWork], null)
+    exQueued(harness, [exWork], '')
+    exQueued(harness, [exElsewhere], exList)
+    exBlocked(harness, [exWork], exList)
+    exBlocked(harness, [exElsewhere, exWork], exList)
+    exBlocked(harness, [exElsewhere, path.join(exWork, 'pkg/sub')], exList)
+    exBlocked(harness, [exWork, exElsewhere], exList)
+  }
+  exBlocked('claude', [path.join(exWork, 'pkg/sub')], exList)
+  exBlocked('claude', [exWork], `${exWork}/\n`)
+  exBlocked('claude', [path.join(exWork, 'gone/deeper')], exList)
+  exBlocked('claude', [exWork], `  ${exWork}  \r\n`)
+  exQueued('claude', [exSibling], exList)
+  exQueued('claude', [path.join(exSibling, 'pkg')], exList)
+  exQueued('claude', [`${exWork}-old`], exList)
+  exBlocked('claude', [path.join(exLink, 'pkg')], exList)
+  exBlocked('claude', [exWork], `${exLink}\n`)
+  exBlocked('claude', [path.join(exWork, 'pkg')], `${path.join(exLink, 'pkg')}\n`)
+  exQueued('claude', [exElsewhere], `# ${exElsewhere}\n`)
+  const unknownNone = exCase('claude', [], exList)
+  assert.equal(unknownNone.report.queued.length, 0, 'a session without a directory is skipped when a list exists')
+  assert.equal(unknownNone.report.excluded, 1)
+  assert.equal(unknownNone.report.excluded_unknown_dir, 1, JSON.stringify(unknownNone.report))
+  for (const harness of ['codex', 'pi', 'muse', 'opencode']) assert.equal(exCase(harness, [], exList).report.excluded_unknown_dir, 1, harness)
+  assert.equal(exCase('claude', [], null).report.queued.length, 1, 'an unknown directory is kept without a list')
+  assert.equal(exCase('claude', [], '# only a comment\n\n').report.queued.length, 1, 'a list without entries excludes nothing')
+  const relativeDir = exCase('claude', ['relative/dir'], exList)
+  assert.equal(relativeDir.report.queued.length, 0)
+  assert.equal(relativeDir.report.excluded_unknown_dir, 1)
+  const hit = exBlocked('claude', [exWork], exList)
+  assert.equal(hit.excluded_unknown_dir, 0)
+
+  const exMention = exCase('claude', [exElsewhere], exList)
+  assert.equal(exMention.report.queued.length, 1)
+  const exMentionState = path.join(exBase, 'mention-state')
+  assert.deepEqual(harvestLib.loadExclusions(exMentionState), { count: 0, dirs: [], mentions: [] }, 'a missing file is an empty list')
+  const exUnreadable = [
+    ['a directory', (file) => fs.mkdirSync(file)],
+    ['a dangling symlink', (file) => fs.symlinkSync(path.join(exBase, 'missing-target'), file)],
+    ['a relative entry', (file) => fs.writeFileSync(file, `${exWork}\nrelative/dir\n`)],
+    ['a tilde entry', (file) => fs.writeFileSync(file, '~/work\n')],
+    ['an inline comment', (file) => fs.writeFileSync(file, `${exWork}  # client\n`)],
+    ['a single-space comment', (file) => fs.writeFileSync(file, `${exWork} # client\n`)],
+    ['a glob star', (file) => fs.writeFileSync(file, `${exWork}/*\n`)],
+    ['a glob question', (file) => fs.writeFileSync(file, `${exWork}/a?\n`)],
+    ['a bracket class', (file) => fs.writeFileSync(file, `${exWork}/[x]\n`)],
+    ['a brace list', (file) => fs.writeFileSync(file, `${exWork}/{a,b}\n`)],
+    ['a NUL byte', (file) => fs.writeFileSync(file, `${exWork}\u0000x\n`)],
+  ]
+  const exStub = path.join(exBase, 'stub-distiller.sh')
+  const exCounter = path.join(exBase, 'distiller-calls')
+  fs.writeFileSync(exStub, `#!/bin/sh\ncat >/dev/null\necho call >> ${JSON.stringify(exCounter)}\nprintf SKIP\n`, { mode: 0o755 })
+  const exCalls = () => { try { return fs.readFileSync(exCounter, 'utf8').split('\n').filter(Boolean).length } catch { return 0 } }
+  const exEntry = (overrides) => ({ version: 1, harness: 'claude', session_id: 'x', source_ref: 'claude:x', score: 50, parts: {}, signals: {}, trust: 'untrusted-session-data', queued_at: new Date().toISOString(), excerpt: 'user: nothing special here', ...overrides })
+  const exQueue = (queueState, name, entry) => {
+    fs.mkdirSync(path.join(queueState, 'harvest/queue'), { recursive: true })
+    fs.writeFileSync(path.join(queueState, 'harvest/queue', name), JSON.stringify(entry))
+  }
+  const exProcessed = (queueState, name) => JSON.parse(fs.readFileSync(path.join(queueState, 'harvest/processed', name), 'utf8'))
+  for (const [label, make] of exUnreadable) {
+    const badState = path.join(exBase, `bad-${label.replace(/\W+/g, '-')}`)
+    exQueue(badState, 'claude-x-m0.json', exEntry({ cwd: exElsewhere, cwds: [exElsewhere] }))
+    fs.mkdirSync(path.join(badState, 'harvest'), { recursive: true })
+    make(path.join(badState, 'harvest/exclude'))
+    const badEnv = { ALAMBIC_STATE_DIR: badState, ALAMBIC_HARVEST_DISTILLER: exStub }
+    const lib = harvestLib.harvestDistill(vault, { distiller: exStub, stateDir: badState, env })
+    assert.equal(lib.ok, false, `${label}: ${JSON.stringify(lib)}`)
+    assert.match(lib.error, /exclude file/)
+    const viaCli = cli(['harvest', 'distill', '--distiller', exStub], badEnv)
+    assert.equal(viaCli.status, 1, `${label}: ${viaCli.stdout}${viaCli.stderr}`)
+    assert.match(JSON.parse(viaCli.stdout).error, /exclude file/)
+    assert.equal(exCalls(), 0, `${label}: the distiller must not run`)
+    assert.deepEqual(fs.readdirSync(path.join(badState, 'harvest/queue')), ['claude-x-m0.json'], `${label}: the queue is untouched`)
+    const scanRun = cli(['harvest', 'scan'], badEnv)
+    assert.equal(scanRun.status, 1, `${label}: ${scanRun.stdout}`)
+    assert.match(JSON.parse(scanRun.stdout).error, /exclude file/, label)
+    const hookCase = exCase('claude', [exElsewhere], null)
+    const hookRun = cli(['harvest', 'scan', '--session', hookCase.file], { ...hookCase.env, ...badEnv })
+    assert.equal(hookRun.status, 1, `${label}: ${hookRun.stdout}`)
+    assert.match(JSON.parse(hookRun.stdout).error, /exclude file/, label)
+    assert.deepEqual(fs.readdirSync(path.join(badState, 'harvest/queue')), ['claude-x-m0.json'], `${label}: a failed scan queues nothing`)
+    const statusRun = cli(['harvest', 'status'], badEnv)
+    assert.equal(statusRun.status, 1, label)
+  }
+
+  const exState = path.join(exBase, 'distill-state')
+  fs.mkdirSync(path.join(exState, 'harvest'), { recursive: true })
+  exQueue(exState, 'claude-inside-m0.json', exEntry({ session_id: 'inside', cwd: path.join(exWork, 'pkg'), cwds: [exElsewhere, path.join(exWork, 'pkg')] }))
+  exQueue(exState, 'claude-first-m0.json', exEntry({ session_id: 'first', cwd: exElsewhere, cwds: [exElsewhere, exWork] }))
+  exQueue(exState, 'claude-keep-m0.json', exEntry({ session_id: 'keep', cwd: exElsewhere, cwds: [exElsewhere] }))
+  exQueue(exState, 'claude-sibling-m0.json', exEntry({ session_id: 'sibling', cwd: exSibling, cwds: [exSibling], excerpt: `user: see ${exSibling}/a.ts:3 and ${exWork}2/b.ts:4` }))
+  exQueue(exState, 'claude-oldcwd-m0.json', exEntry({ session_id: 'oldcwd', cwd: path.join(exWork, 'pkg') }))
+  exQueue(exState, 'claude-oldmention-m0.json', exEntry({ session_id: 'oldmention', cwd: exElsewhere, excerpt: `user: look at ${exWork}/src/a.ts:3 please` }))
+  exQueue(exState, 'claude-oldbare-m0.json', exEntry({ session_id: 'oldbare', cwd: exElsewhere, excerpt: `user: the folder is ${exWork}` }))
+  exQueue(exState, 'claude-oldunknown-m0.json', exEntry({ session_id: 'oldunknown', cwd: null }))
+  exQueue(exState, 'claude-nodir-m0.json', exEntry({ session_id: 'nodir', cwds: [] }))
+  exQueue(exState, 'claude-oldother-m0.json', exEntry({ session_id: 'oldother', cwd: exElsewhere }))
+  fs.writeFileSync(path.join(exState, 'harvest/exclude'), exList)
+  const exDry = harvestLib.harvestDistill(vault, { distiller: exStub, stateDir: exState, env, dryRun: true })
+  assert.equal(exDry.excluded, 7, JSON.stringify(exDry))
+  assert.equal(fs.readdirSync(path.join(exState, 'harvest/queue')).length, 10, 'a dry run retires nothing')
+  assert.equal(exCalls(), 0)
+  const exRun = harvestLib.harvestDistill(vault, { distiller: exStub, stateDir: exState, env, max: 2 })
+  assert.equal(exRun.ok, true, JSON.stringify(exRun))
+  assert.equal(exRun.excluded, 7, JSON.stringify(exRun))
+  assert.equal(exRun.excluded_unknown_dir, 2, JSON.stringify(exRun))
+  assert.equal(exCalls(), 2, 'excluded entries are retired before the batch is cut, so kept ones still reach the model')
+  assert.equal(exRun.skipped, 2)
+  const exLeft = fs.readdirSync(path.join(exState, 'harvest/queue')).sort()
+  assert.equal(exLeft.length, 1, JSON.stringify(exLeft))
+  for (const name of ['claude-inside-m0.json', 'claude-first-m0.json', 'claude-oldcwd-m0.json', 'claude-oldmention-m0.json', 'claude-oldbare-m0.json', 'claude-oldunknown-m0.json', 'claude-nodir-m0.json']) {
+    const processed = exProcessed(exState, name)
+    assert.equal(processed.status, 'excluded', name)
+    assert.equal(processed.cwd, null, 'a retired exclusion keeps no directory')
+    assert.deepEqual(processed.cwds, [])
+    assert.equal('excerpt' in processed, false)
+  }
+  const exAfter = harvestLib.harvestDistill(vault, { distiller: exStub, stateDir: exState, env })
+  assert.equal(exAfter.excluded, 0)
+  assert.equal(exCalls(), 3)
+  assert.equal(fs.readdirSync(path.join(exState, 'harvest/queue')).length, 0)
+
+  const exDigestState = path.join(exBase, 'digest-state')
+  fs.mkdirSync(path.join(exDigestState, 'harvest'), { recursive: true })
+  exQueue(exDigestState, 'claude-drop-m0.json', exEntry({ session_id: 'drop', cwd: exWork, cwds: [exWork], score: 90 }))
+  exQueue(exDigestState, 'claude-mention-m0.json', exEntry({ session_id: 'mention', cwd: exElsewhere, excerpt: `user: see ${exWork}/a.ts:1`, score: 80 }))
+  exQueue(exDigestState, 'claude-nodir-m0.json', exEntry({ session_id: 'nodir', cwd: null, score: 70 }))
+  exQueue(exDigestState, 'claude-keep-m0.json', exEntry({ session_id: 'keep', cwd: exElsewhere, cwds: [exElsewhere], score: 10 }))
+  fs.writeFileSync(path.join(exDigestState, 'harvest/exclude'), exList)
+  const exDigestOut = path.join(exBase, 'digest-out/digest.json')
+  const exDigest = harvestLib.harvestDigest(vault, { out: exDigestOut, stateDir: exDigestState })
+  assert.equal(exDigest.count, 1, JSON.stringify(exDigest))
+  assert.equal(exDigest.excluded, 3)
+  assert.equal(exDigest.excluded_unknown_dir, 1)
+  assert.deepEqual(JSON.parse(fs.readFileSync(exDigestOut, 'utf8')).entries.map((item) => item.source_ref), ['claude:x'])
+  assert.equal(JSON.parse(fs.readFileSync(exDigestOut, 'utf8')).entries[0].name, 'claude-keep-m0.json')
+  assert.equal(fs.readdirSync(path.join(exDigestState, 'harvest/queue')).length, 4, 'digest leaves the queue as it was')
+  for (const [label, make] of exUnreadable) {
+    const badDigestState = path.join(exBase, `digest-bad-${label.replace(/\W+/g, '-')}`)
+    exQueue(badDigestState, 'claude-x-m0.json', exEntry({ cwd: exElsewhere, cwds: [exElsewhere] }))
+    fs.mkdirSync(path.join(badDigestState, 'harvest'), { recursive: true })
+    make(path.join(badDigestState, 'harvest/exclude'))
+    const badOut = path.join(exBase, `digest-bad-out-${label.replace(/\W+/g, '-')}/d.json`)
+    const refusedDigest = cli(['harvest', 'digest', '--out', badOut], { ALAMBIC_STATE_DIR: badDigestState })
+    assert.notEqual(refusedDigest.status, 0, label)
+    assert.match(refusedDigest.stderr, /exclude file/, label)
+    assert.equal(fs.existsSync(path.dirname(badOut)), false, `${label}: no digest file or directory is created`)
+    assert.deepEqual(fs.readdirSync(path.join(badDigestState, 'harvest/queue')), ['claude-x-m0.json'])
+  }
+
+  const exDots = path.join(exBase, 'dots-state')
+  fs.mkdirSync(path.join(exDots, 'harvest'), { recursive: true })
+  fs.writeFileSync(path.join(exDots, 'harvest/exclude'), `${exWork}\n${path.join(home, 'proj')}\n`)
+  const exAdd = (name, text) => exQueue(exDots, `claude-${name}-m0.json`, exEntry({ session_id: name, cwd: exElsewhere, cwds: [exElsewhere], excerpt: `user: ${text}` }))
+  const exSpell = ['tilde', 'envvar', 'braced']
+  exAdd('dot', `the folder is ${exWork}.`)
+  exAdd('dots', `the folder is ${exWork}...`)
+  exAdd('comma', `(${exWork}), then`)
+  exAdd('tilde', 'see ~/proj/a.ts:3')
+  exAdd('envvar', 'see $HOME/proj/a.ts:3')
+  exAdd('braced', 'see ${HOME}/proj/a.ts:3')
+  exAdd('keepts', `open ${exWork}.ts`)
+  exAdd('keep2', `open ${exWork}2/a`)
+  exAdd('keeptilde', 'see ~/proj2/a.ts:3')
+  exAdd('keepdots', `read ...${exElsewhere}.`)
+  const exBefore = exCalls()
+  const exDotRun = harvestLib.harvestDistill(vault, { distiller: exStub, stateDir: exDots, env })
+  assert.equal(exDotRun.excluded, 6, JSON.stringify(exDotRun))
+  assert.equal(exCalls() - exBefore, 4, 'only the four unrelated excerpts reach the distiller')
+  for (const name of ['dot', 'dots', 'comma', ...exSpell]) assert.equal(exProcessed(exDots, `claude-${name}-m0.json`).status, 'excluded', name)
+  assert.equal(harvestLib.pathMentioned(`at ${exWork}.`, exWork, 'linux'), true)
+  assert.equal(harvestLib.pathMentioned(`at ${exWork}...`, exWork, 'linux'), true)
+  assert.equal(harvestLib.pathMentioned(`at ${exWork}.ts`, exWork, 'linux'), false)
+  assert.equal(harvestLib.pathMentioned(`at ${exWork}2`, exWork, 'linux'), false)
+  assert.equal(harvestLib.pathMentioned(`at...${exWork}/a`, exWork, 'linux'), true)
+  assert.equal(harvestLib.pathMentioned(`at x${exWork}/a`, exWork, 'linux'), true)
+  assert.equal(harvestLib.pathInside('/Vol/Work/pkg', '/vol/work', 'darwin'), true)
+  assert.equal(harvestLib.pathInside('/Vol/Work/pkg', '/vol/work', 'linux'), false)
+  assert.equal(harvestLib.pathInside('/Vol/Work2', '/vol/work', 'darwin'), false)
+  assert.equal(harvestLib.pathMentioned('see /Vol/Work/a.ts:3', '/vol/work', 'darwin'), true)
+  assert.equal(harvestLib.pathMentioned('see /Vol/Work/a.ts:3', '/vol/work', 'linux'), false)
+  assert.equal(harvestLib.pathMentioned('see /Vol/Work2/a.ts:3', '/vol/work', 'darwin'), false)
+  for (const [text, expected] of [[`-I${exWork}/include`, true], [`-C${exWork}`, true], [`--dir=${exWork}`, true], [`cd ${exWork}`, true], [`-L ${exWork}/lib`, true], [`/x${exWork}`, false], [`/x${exWork}/a`, false], [`/x/y.z${exWork}`, false], [`rel${exWork}`, true]]) {
+    assert.equal(harvestLib.pathMentioned(text, exWork, 'linux'), expected, text)
+  }
+  const exFlag = path.join(exBase, 'flag-state')
+  fs.mkdirSync(path.join(exFlag, 'harvest'), { recursive: true })
+  fs.writeFileSync(path.join(exFlag, 'harvest/exclude'), `${exWork}\n`)
+  for (const [name, text] of [['flagi', `gcc -I${exWork}/include`], ['flagc', `git -C${exWork} status`], ['flagd', `tool --dir=${exWork}/x`]]) exQueue(exFlag, `claude-${name}-m0.json`, exEntry({ session_id: name, cwd: exElsewhere, cwds: [exElsewhere], excerpt: `user: ${text}` }))
+  exQueue(exFlag, 'claude-prefixed-m0.json', exEntry({ session_id: 'prefixed', cwd: exElsewhere, cwds: [exElsewhere], excerpt: `user: open /x${exWork}/a` }))
+  const exFlagRun = harvestLib.harvestDistill(vault, { distiller: exStub, stateDir: exFlag, env })
+  assert.equal(exFlagRun.excluded, 3, JSON.stringify(exFlagRun))
+  const exOddDir = path.join(exBase, 'Proj #1')
+  const exOddBrackets = path.join(exBase, 'we{ird}[x]*?')
+  fs.mkdirSync(path.join(exOddDir, 'src'), { recursive: true })
+  fs.mkdirSync(exOddBrackets)
+  exBlocked('claude', [path.join(exOddDir, 'src')], `${exOddDir}\n`)
+  exBlocked('claude', [exOddBrackets], `${exOddBrackets}\n`)
+  exQueued('claude', [exElsewhere], `${exOddDir}\n${exOddBrackets}\n`)
+  assert.throws(() => { const odd = path.join(exBase, 'oddstate'); fs.mkdirSync(path.join(odd, 'harvest'), { recursive: true }); fs.writeFileSync(path.join(odd, 'harvest/exclude'), `${exBase}/missing #1\n`); harvestLib.loadExclusions(odd) }, /malformed/, 'the same shape is refused when the directory does not exist')
+  const exHomeState = path.join(exBase, 'home-state')
+  fs.mkdirSync(path.join(exHomeState, 'harvest'), { recursive: true })
+  fs.writeFileSync(path.join(exHomeState, 'harvest/exclude'), `${exBase}/home/proj\n`)
+  const exHomeEnv = { HOME: `${exBase}/HOME` }
+  assert.ok(harvestLib.loadExclusions(exHomeState, exHomeEnv, 'darwin').mentions.includes('~/proj'), 'darwin compares HOME case-insensitively')
+  assert.equal(harvestLib.loadExclusions(exHomeState, exHomeEnv, 'linux').mentions.includes('~/proj'), false)
+  const nfd = 'café'
+  const nfc = 'café'
+  assert.equal(harvestLib.pathInside(`/v/${nfd}/x`, `/v/${nfc}`, 'darwin'), true)
+  assert.equal(harvestLib.pathInside(`/v/${nfd}/x`, `/v/${nfc}`, 'linux'), false)
+  assert.equal(harvestLib.pathMentioned(`see /v/${nfd}/x.ts:1`, `/v/${nfc}`, 'darwin'), true)
+  assert.equal(harvestLib.pathMentioned(`see /v/${nfd}/x.ts:1`, `/v/${nfc}`, 'linux'), false)
+  const exRescan = exCase('claude', [exWork], exList)
+  const exRescanAgain = harvestLib.harvestScan(vault, { harnesses: ['claude'], stateDir: exRescan.state, env: exRescan.env })
+  assert.equal(exRescanAgain.excluded, 0, 'an unchanged excluded session is not counted again')
+
+  const exQueuedFirst = exCase('claude', [path.join(exWork, 'pkg')], null)
+  assert.equal(exQueuedFirst.report.queued.length, 1)
+  const exQueuedEntry = JSON.parse(fs.readFileSync(path.join(exQueuedFirst.state, 'harvest/queue', exQueuedFirst.report.queued[0].name), 'utf8'))
+  assert.deepEqual(exQueuedEntry.cwds, [path.join(exWork, 'pkg')], 'queue entries carry the directory list')
+  fs.writeFileSync(path.join(exQueuedFirst.state, 'harvest/exclude'), exList)
+  const exLate = harvestLib.harvestDistill(vault, { distiller: exStub, stateDir: exQueuedFirst.state, env })
+  assert.equal(exLate.excluded, 1, 'an entry queued before the directory was listed is retired')
+  assert.equal(exCalls(), exBefore + 5)
+
+  const exCounted = cli(['harvest', 'status'], { ALAMBIC_STATE_DIR: exQueuedFirst.state })
+  assert.equal(exCounted.status, 0, exCounted.stderr)
+  assert.equal(JSON.parse(exCounted.stdout).exclusion_entries, 1)
+  assert.equal(exCounted.stdout.includes(exBase), false, 'status never prints an excluded path')
+  assert.equal(JSON.parse(cli(['harvest', 'status'], { ALAMBIC_STATE_DIR: path.join(exBase, 'none') }).stdout).exclusion_entries, 0)
+  const exMultiState = exCase('claude', [exElsewhere], `# one\n${exWork}\n\n${exSibling}\n`).state
+  assert.equal(JSON.parse(cli(['harvest', 'status'], { ALAMBIC_STATE_DIR: exMultiState }).stdout).exclusion_entries, 2)
+  const hookInside = exCase('claude', [exWork], null)
+  const exHook = cli(['harvest', 'scan', '--session', hookInside.file], { ...hookInside.env, ALAMBIC_STATE_DIR: exQueuedFirst.state })
+  assert.equal(JSON.parse(exHook.stdout).excluded, 1, 'the session hook path applies the list')
+  assert.equal(exHook.status, 0)
+  assert.equal(fs.readdirSync(path.join(exQueuedFirst.state, 'harvest/queue')).length, 0)
+
   assert.equal(isPortableSourceScheme('muse:abc'), true, 'muse: is a portable source scheme')
   assert.ok(scanUnsafe('/home/u/.local/share/muse/sessions/x.jsonl').includes('raw_transcript_path'), 'a muse session path is a raw transcript')
   const museDraft = path.join(vault, 'docs/inbox/ai/muse-source.md')

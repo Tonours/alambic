@@ -110,6 +110,8 @@ export function readSession(harness, file) {
   let id = path.basename(file, '.jsonl')
   if (id === 'session') id = path.basename(path.dirname(file))
   let cwd = null
+  const dirs = new Set()
+  const seen = (value) => { if (typeof value === 'string' && value) dirs.add(value) }
   const messages = []
   let lastAcceptedIntent = ''
   const push = (role, parts) => {
@@ -131,6 +133,7 @@ export function readSession(harness, file) {
     try { record = JSON.parse(line) } catch { continue }
     if (harness === 'claude') {
       if (record.sessionId) id = record.sessionId
+      seen(record.cwd)
       if (record.cwd && !cwd) cwd = record.cwd
       if (record.isMeta || record.isSidechain || !['user', 'assistant'].includes(record.type)) continue
       push(record.type, textParts(record.message?.content, ['text']))
@@ -138,13 +141,17 @@ export function readSession(harness, file) {
       const payload = record.payload || {}
       if (record.type === 'session_meta') {
         id = payload.session_id || payload.id || id
+        seen(payload.cwd)
         cwd = payload.cwd || cwd
+      } else if (record.type === 'turn_context') {
+        seen(payload.cwd)
       } else if (record.type === 'response_item' && payload.type === 'message' && ['user', 'assistant'].includes(payload.role)) {
         push(payload.role, textParts(payload.content, ['input_text', 'output_text']))
       }
     } else if (harness === 'pi') {
       if (record.type === 'session') {
         id = record.id || id
+        seen(record.cwd)
         cwd = record.cwd || cwd
       } else if (record.type === 'message' && ['user', 'assistant'].includes(record.message?.role)) {
         push(record.message.role, textParts(record.message.content, ['text']))
@@ -160,6 +167,8 @@ export function readSession(harness, file) {
       for (const rec of recs) {
         const pt = rec?.payload_type
         const payload = rec?.payload || {}
+        if (pt === 'runtime.session.route_facts') seen(payload.record?.cwd)
+        else if (pt === 'runtime.session.metadata' || pt === 'session.workspace_branch.observed') seen(payload.record?.workspace_root)
         if (pt === 'runtime.user_intent.accepted') {
           const refill = museTextBlocks(payload.refill_blocks)
           const blocks = refill.length ? refill : museTextBlocks(payload.model_messages)
@@ -184,7 +193,7 @@ export function readSession(harness, file) {
       }
     }
   }
-  return { harness, id: String(id), cwd, file, messages }
+  return { harness, id: String(id), cwd, cwds: [...dirs], file, messages }
 }
 
 const OPENCODE_SEP = '\u001f'
@@ -222,13 +231,18 @@ export function readOpencodeSession(dbPath, sessionId, env = process.env) {
   let sessionRows
   try { sessionRows = sqliteRows(dbPath, `SELECT directory FROM session WHERE id = '${String(sessionId).replace(/'/g, "''")}';`, env) } catch { throw new Error('opencode session not found') }
   const cwd = sessionRows[0]?.[0] || null
+  const dirs = new Set(cwd ? [cwd] : [])
   const rows = sqliteRows(dbPath, `SELECT m.id, m.data, p.data FROM message m LEFT JOIN part p ON p.message_id = m.id AND json_extract(p.data, '$.type') = 'text' WHERE m.session_id = '${String(sessionId).replace(/'/g, "''")}' ORDER BY m.time_created, m.id, p.time_created, p.id;`, env)
   const byMessage = new Map()
   for (const [mid, mdata, pdata] of rows) {
     if (!mid) continue
     if (!byMessage.has(mid)) {
       let role = null
-      try { role = JSON.parse(mdata || '{}').role || null } catch { role = null }
+      try {
+        const data = JSON.parse(mdata || '{}')
+        role = data.role || null
+        for (const value of [data.path?.cwd, data.path?.root]) if (typeof value === 'string' && value) dirs.add(value)
+      } catch { role = null }
       byMessage.set(mid, { role, texts: [] })
     }
     if (!pdata) continue
@@ -248,7 +262,7 @@ export function readOpencodeSession(dbPath, sessionId, env = process.env) {
     if (!['user', 'assistant'].includes(role) || !texts.length) continue
     push(role, texts)
   }
-  return { harness: 'opencode', id: String(sessionId), cwd, file: `${dbPath}#${sessionId}`, messages }
+  return { harness: 'opencode', id: String(sessionId), cwd, cwds: [...dirs], file: `${dbPath}#${sessionId}`, messages }
 }
 
 function count(regex, text) { return (String(text).match(regex) || []).length }
@@ -440,6 +454,122 @@ export function bumpMetrics(stateDir, delta) {
   })
 }
 
+function canonicalPath(target) {
+  const resolved = path.resolve(target)
+  let current = resolved
+  const tail = []
+  while (!fs.existsSync(current) && path.dirname(current) !== current) {
+    tail.unshift(path.basename(current))
+    current = path.dirname(current)
+  }
+  try { return path.join(fs.realpathSync.native(current), ...tail) } catch { return resolved }
+}
+
+function pathForms(target) { return [...new Set([path.resolve(target), canonicalPath(target)])] }
+
+const fold = (value, platform) => platform === 'darwin' ? String(value).normalize('NFC').toLowerCase() : String(value)
+
+export function pathInside(dir, parent, platform = process.platform) {
+  const relative = path.relative(fold(parent, platform), fold(dir, platform))
+  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+}
+
+const NAME_CHAR = /[A-Za-z0-9_-]/
+
+function closedAfter(value, index) {
+  let end = index
+  while (value[end] === '.') end += 1
+  return end >= value.length || !NAME_CHAR.test(value[end])
+}
+
+const RUN_CHAR = /[A-Za-z0-9._-]/
+
+function closedBefore(value, index, rooted) {
+  if (index === 0) return true
+  if (!rooted) return value[index - 1] === '.' || !NAME_CHAR.test(value[index - 1])
+  let start = index
+  while (start > 0 && RUN_CHAR.test(value[start - 1])) start -= 1
+  return start === index || start === 0 || value[start - 1] !== '/'
+}
+
+export function pathMentioned(text, target, platform = process.platform) {
+  const value = fold(text, platform)
+  const needle = fold(target, platform)
+  if (!needle) return false
+  for (let at = value.indexOf(needle); at >= 0; at = value.indexOf(needle, at + 1)) {
+    if ((needle.endsWith('/') || closedAfter(value, at + needle.length)) && closedBefore(value, at, needle.startsWith('/'))) return true
+  }
+  return false
+}
+
+const MALFORMED_ENTRY = /[\u0000-\u001f\u007f*?[\]{}]|\s#/
+
+function isDirectory(entry) { try { return fs.statSync(entry).isDirectory() } catch { return false } }
+
+function homeSpellings(listed, env, platform) {
+  const home = env.HOME || os.homedir()
+  if (!home || !path.isAbsolute(home)) return []
+  const spellings = []
+  for (const parent of pathForms(home)) {
+    if (parent === path.sep) continue
+    for (const form of listed) {
+      if (form === parent || !pathInside(form, parent, platform)) continue
+      const rest = form.slice(parent.length)
+      spellings.push(`~${rest}`, `$HOME${rest}`, `$` + `{HOME}${rest}`)
+    }
+  }
+  return spellings
+}
+
+export function loadExclusions(stateDir = null, env = process.env, platform = process.platform) {
+  const file = harvestDir(stateDir, 'exclude')
+  let text
+  try { text = fs.readFileSync(file, 'utf8') } catch (error) {
+    if (error.code === 'ENOENT' && !fs.lstatSync(file, { throwIfNoEntry: false })) return { count: 0, dirs: [], mentions: [] }
+    throw new Error('harvest exclude file is unreadable')
+  }
+  const entries = text.split('\n').map((line) => line.trim()).filter((line) => line && !line.startsWith('#'))
+  if (entries.some((entry) => !path.isAbsolute(entry))) throw new Error('harvest exclude file holds a relative entry')
+  if (entries.some((entry) => MALFORMED_ENTRY.test(entry) && !isDirectory(entry))) throw new Error('harvest exclude file holds a malformed entry')
+  const dirs = entries.map(pathForms)
+  return { count: entries.length, dirs, mentions: [...new Set(dirs.flatMap((listed) => [...listed, ...homeSpellings(listed, env, platform)]))] }
+}
+
+function excludedDirs(exclusions, dirs) {
+  if (!exclusions.count) return null
+  const known = dirs.filter((dir) => typeof dir === 'string' && dir)
+  const absolute = known.filter((dir) => path.isAbsolute(dir))
+  for (const dir of absolute) {
+    const forms = pathForms(dir)
+    if (exclusions.dirs.some((listed) => listed.some((parent) => forms.some((form) => pathInside(form, parent))))) return 'dir'
+  }
+  return !known.length || absolute.length < known.length ? 'unknown' : null
+}
+
+function excludedExcerpt(exclusions, excerpt) {
+  return exclusions.mentions.some((target) => pathMentioned(excerpt, target))
+}
+
+function entryDirs(entry) { return [...(Array.isArray(entry.cwds) ? entry.cwds : []), entry.cwd] }
+
+function excludedEntry(exclusions, entry) {
+  return excludedDirs(exclusions, entryDirs(entry)) || (excludedExcerpt(exclusions, entry.excerpt || '') ? 'dir' : null)
+}
+
+function partitionExcluded(exclusions, items) {
+  const kept = []
+  const dropped = []
+  let unknown = 0
+  for (const item of items) {
+    if (!excludedEntry(exclusions, item.entry)) { kept.push(item); continue }
+    dropped.push(item)
+    if (excludedDirs(exclusions, entryDirs(item.entry)) === 'unknown') unknown += 1
+  }
+  return { kept, dropped, unknown }
+}
+
+function exclusionError(report, error) { return { ...report, ok: false, error: error.message } }
+
 function safeId(value) { return String(value).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80) || crypto.createHash('sha256').update(String(value)).digest('hex').slice(0, 16) }
 
 function opencodeSessionId(value) {
@@ -460,23 +590,30 @@ export function harvestScan(root, { harnesses = HARNESSES, session = null, minSc
     : session
       ? [{ harness: sessionHarness, file: path.resolve(session) }]
       : harnesses.flatMap((harness) => listSessionFiles(harness, roots).map((file) => ({ harness, file })))
-  const report = { ok: true, dry_run: dryRun, min_score: minScore, scanned: 0, queued: [], below: 0, skipped_recent: 0, skipped_unchanged: 0, skipped_pending: 0, dropped_unsafe: 0 }
+  const report = { ok: true, dry_run: dryRun, min_score: minScore, scanned: 0, queued: [], below: 0, skipped_recent: 0, skipped_unchanged: 0, skipped_pending: 0, dropped_unsafe: 0, excluded: 0, excluded_unknown_dir: 0 }
+  let exclusions
+  try { exclusions = loadExclusions(stateDir, env) } catch (error) { return exclusionError(report, error) }
+  const noteExcluded = (verdict) => { report.excluded += 1; if (verdict === 'unknown') report.excluded_unknown_dir += 1 }
   const queueParsed = (harness, parsed, previous, size, mtimeMs, key) => {
     const fresh = parsed.messages.slice(previous?.messages || 0)
     report.scanned += 1
     cursor.files[key] = { size, mtimeMs, messages: parsed.messages.length }
     if (!fresh.length) return
+    const verdict = excludedDirs(exclusions, parsed.cwds || [parsed.cwd])
+    if (verdict) { noteExcluded(verdict); return }
     const scored = scoreSession(fresh)
     if (scored.score < minScore) { report.below += 1; return }
     const { excerpt, dropped_unsafe } = buildExcerpt(fresh)
     report.dropped_unsafe += dropped_unsafe
     if (!excerpt || scanUnsafe(excerpt).length) { report.below += 1; return }
+    if (excludedExcerpt(exclusions, excerpt)) { noteExcluded('dir'); return }
     const entry = {
       version: 1,
       harness,
       session_id: parsed.id,
       source_ref: `${harness}:${parsed.id}`,
       cwd: parsed.cwd,
+      cwds: parsed.cwds || [],
       score: scored.score,
       parts: scored.parts,
       signals: scored.signals,
@@ -532,7 +669,7 @@ export function harvestScan(root, { harnesses = HARNESSES, session = null, minSc
       try { parsed = readOpencodeSession(item.db, item.id, env) } catch { continue }
       if (!parsed.messages.length) continue
       if (previous && previous.messages === parsed.messages.length && previous.mtimeMs === item.time_updated) { report.skipped_unchanged += 1; continue }
-      queueParsed('opencode', { ...parsed, cwd: parsed.cwd || item.cwd }, previous, item.time_updated, item.time_updated, key)
+      queueParsed('opencode', { ...parsed, cwd: parsed.cwd || item.cwd, cwds: [...new Set([...parsed.cwds, ...(item.cwd ? [item.cwd] : [])])] }, previous, item.time_updated, item.time_updated, key)
     }
   }
   for (const [file, value] of Object.entries(cursor.files)) if (now - value.mtimeMs > CURSOR_TTL_MS) delete cursor.files[file]
@@ -655,9 +792,15 @@ function distillerEnv(env) {
 export function harvestDistill(root, { distiller = null, max = 5, stateDir = null, timeoutMs = 180000, env = process.env, dryRun = false } = {}) {
   assertStateOutside(root, stateDir)
   const command = resolveDistiller(distiller, env)
-  const report = { ok: true, distiller: command ? command.split(/\s+/)[0] : null, written: [], skipped: 0, failed: [] }
+  const report = { ok: true, distiller: command ? command.split(/\s+/)[0] : null, written: [], skipped: 0, failed: [], excluded: 0, excluded_unknown_dir: 0 }
+  let exclusions
+  try { exclusions = loadExclusions(stateDir, env) } catch (error) { return exclusionError(report, error) }
   if (!command) return { ...report, ok: true, unavailable: true }
-  const queue = listQueue(stateDir).sort((a, b) => b.entry.score - a.entry.score).slice(0, max)
+  const { kept, dropped, unknown } = partitionExcluded(exclusions, listQueue(stateDir))
+  report.excluded = dropped.length
+  report.excluded_unknown_dir = unknown
+  if (!dryRun) for (const item of dropped) retire(stateDir, item.name, 'excluded', { cwd: null, cwds: [] })
+  const queue = kept.sort((a, b) => b.entry.score - a.entry.score).slice(0, max)
   for (const { name, entry } of queue) {
     if (dryRun) { report.written.push({ name, dry_run: true }); continue }
     const result = spawnSync('/bin/sh', ['-c', command], {
@@ -699,7 +842,10 @@ export function harvestDistill(root, { distiller = null, max = 5, stateDir = nul
 
 export function harvestDigest(root, { out, max = 20, stateDir = null } = {}) {
   if (!out) throw new Error('usage: alambic harvest digest --out FILE')
-  const entries = listQueue(stateDir).sort((a, b) => b.entry.score - a.entry.score).slice(0, max)
+  let exclusions
+  try { exclusions = loadExclusions(stateDir) } catch (error) { throw new Error(`harvest digest refused: ${error.message}`) }
+  const { kept, dropped, unknown } = partitionExcluded(exclusions, listQueue(stateDir))
+  const entries = kept.sort((a, b) => b.entry.score - a.entry.score).slice(0, max)
   const digest = {
     version: 1,
     kind: 'alambic-harvest-digest',
@@ -710,7 +856,7 @@ export function harvestDigest(root, { out, max = 20, stateDir = null } = {}) {
   const target = path.resolve(out)
   if (insideVault(root, path.dirname(target))) throw new Error('harvest digest --out must be outside the vault')
   writeJson(target, digest)
-  return { ok: true, out: target, count: digest.entries.length }
+  return { ok: true, out: target, count: digest.entries.length, excluded: dropped.length, excluded_unknown_dir: unknown }
 }
 
 export function harvestAck(root, { digest, stateDir = null, dryRun = false } = {}) {
@@ -741,11 +887,16 @@ export function harvestStatus(root, { stateDir = null } = {}) {
     if (payload.decision === 'reject') metrics.rejected += 1
   }
   const reviewed = metrics.accepted + metrics.rejected
+  let exclusionEntries = 0
+  let exclusionProblem = null
+  try { exclusionEntries = loadExclusions(stateDir).count } catch (error) { exclusionProblem = error.message }
   const inbox = path.join(root, 'docs/inbox/ai')
   let pending = []
   try { pending = fs.readdirSync(inbox).filter((name) => /^harvest-.*\.md$/.test(name)).sort().map((name) => `docs/inbox/ai/${name}`) } catch {}
   return {
-    ok: true,
+    ok: !exclusionProblem,
+    ...(exclusionProblem ? { error: exclusionProblem } : {}),
+    exclusion_entries: exclusionEntries,
     metrics: Object.fromEntries(COUNTERS.map((key) => [key, metrics[key]])),
     review_acceptance_rate: reviewed ? Number((metrics.accepted / reviewed).toFixed(3)) : null,
     queue: listQueue(stateDir).length,
