@@ -585,7 +585,7 @@ try {
     assert.equal(report.excluded, 0)
     return report
   }
-  const exHarnesses = ['claude', 'codex', 'pi', 'muse', 'opencode']
+  const exHarnesses = ['claude', 'codex', 'pi', 'muse', ...(realSqlite ? ['opencode'] : [])]
   const exList = `# private work\n\n${exWork}\n`
   for (const harness of exHarnesses) {
     exQueued(harness, [exWork], null)
@@ -611,7 +611,7 @@ try {
   assert.equal(unknownNone.report.queued.length, 0, 'a session without a directory is skipped when a list exists')
   assert.equal(unknownNone.report.excluded, 1)
   assert.equal(unknownNone.report.excluded_unknown_dir, 1, JSON.stringify(unknownNone.report))
-  for (const harness of ['codex', 'pi', 'muse', 'opencode']) assert.equal(exCase(harness, [], exList).report.excluded_unknown_dir, 1, harness)
+  for (const harness of exHarnesses.filter((name) => name !== 'claude')) assert.equal(exCase(harness, [], exList).report.excluded_unknown_dir, 1, harness)
   assert.equal(exCase('claude', [], null).report.queued.length, 1, 'an unknown directory is kept without a list')
   assert.equal(exCase('claude', [], '# only a comment\n\n').report.queued.length, 1, 'a list without entries excludes nothing')
   const relativeDir = exCase('claude', ['relative/dir'], exList)
