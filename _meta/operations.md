@@ -172,8 +172,8 @@ _meta/engine-sync.sh [--from DIR] [--check] [--overwrite-local]
 
 The source is `--from`, else `$ALAMBIC_ENGINE_SOURCE`, else `~/work/alambic`,
 and its tracked tree must be clean. The command copies the source's tracked
-files under `_meta/`, plus `package.json`, `npm-shrinkwrap.json` and
-`.github/workflows/alambic-sidekick-daily.yml`, with their file modes. Vault
+files under `_meta/`, plus `package.json`, `package-lock.json`, `npm-shrinkwrap.json`
+and `.github/workflows/alambic-sidekick-daily.yml`, with their file modes. Vault
 data stays put: `_meta/evals/`, `_meta/enrich-ledger.json`,
 `_meta/technical-attention-policy.json`, `_meta/youtube-knowledge-sources.tsv`
 and the lock itself. Files listed in the previous lock that left the source are
@@ -182,6 +182,10 @@ record, that exists in the vault with bytes different from the source, is a
 collision: the sync refuses, names it, writes nothing and exits 1, even with
 `--overwrite-local`. Move or delete the vault file, then rerun. Equal bytes are
 adopted silently.
+
+Upgrade note: the engine now ships `package-lock.json`. A vault that already
+has its own, differing `package-lock.json` hits that refusal on the first sync
+after the change. Move the file away, then rerun the sync.
 
 `_meta/engine.lock.json` records the source, its commit and, per file, a
 sha256 and a mode. The source is the checkout's `remote.origin.url` with

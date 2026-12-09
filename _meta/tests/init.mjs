@@ -17,7 +17,7 @@ try {
   const ignored = new Set(fs.readFileSync(path.join(root, '.gitignore'), 'utf8').split('\n'))
   const missingIgnore = fs.readFileSync(path.join(root, '_meta/templates/gitignore'), 'utf8').split('\n').filter((line) => line && !line.startsWith('#') && !ignored.has(line))
   assert(missingIgnore.length === 0, `.gitignore lacks _meta/templates/gitignore entries: ${missingIgnore.join(', ')}`)
-  for (const rel of ['.github/workflows/ci.yml', '.gitignore', 'package.json', 'npm-shrinkwrap.json', '_meta/alambic.mjs', 'kb/_index.md', 'ref/home.md']) {
+  for (const rel of ['.github/workflows/ci.yml', '.gitignore', 'package.json', 'npm-shrinkwrap.json', 'package-lock.json', '_meta/alambic.mjs', 'kb/_index.md', 'ref/home.md']) {
     assert(fs.existsSync(path.join(dest, rel)), `init missing ${rel}`)
   }
   for (const rel of ['.leak-patterns', 'PLAN.md', '.git', 'node_modules', '.workflow', '_meta/.cache']) {
@@ -62,7 +62,7 @@ try {
   const fallback = spawnSync(process.execPath, [path.join(dest, '_meta/alambic.mjs'), 'init', copy], { encoding: 'utf8', env: { ...process.env, GIT_CEILING_DIRECTORIES: path.dirname(dest) } })
   assert(fallback.status === 0, `fallback init failed: ${fallback.stderr}`)
   for (const rel of ['docs/inbox/ai/attention-digest-test.md', '.leak-patterns', engineLock, 'docs/inbox/manual/fallback-capture.md', ...maintainerFiles]) assert(!fs.existsSync(path.join(copy, rel)), `fallback init copied ${rel}`)
-  for (const rel of ['docs/inbox/README.md', 'docs/inbox/ai/.gitkeep', '.github/workflows/ci.yml', '.gitignore', 'npm-shrinkwrap.json']) assert(fs.existsSync(path.join(copy, rel)), `fallback init missing ${rel}`)
+  for (const rel of ['docs/inbox/README.md', 'docs/inbox/ai/.gitkeep', '.github/workflows/ci.yml', '.gitignore', 'npm-shrinkwrap.json', 'package-lock.json']) assert(fs.existsSync(path.join(copy, rel)), `fallback init missing ${rel}`)
   const gitSource = `${dest}-git-source`
   const seeded = spawnSync(process.execPath, [path.join(root, '_meta/alambic.mjs'), 'init', gitSource], { encoding: 'utf8' })
   assert(seeded.status === 0, `git-source init failed: ${seeded.stderr}`)
