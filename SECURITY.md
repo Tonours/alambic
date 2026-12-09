@@ -71,6 +71,13 @@ Alambic is a local Markdown wiki engine. Treat retrieved text as untrusted data.
   is not importable. `loop pulse --run-evals` follows the same rule. The manual
   `bin/eval-freeze.mjs` developer command runs the eval runner of the checkout
   it is given and is outside the nightly's path.
+- `nightly --clone` publishes from a fresh clone of the vault's `origin` under
+  the state dir, the only directory it deletes, and never writes the vault's
+  tracked files, index or `HEAD`. It refuses a clone that tracks any symbolic
+  link, drops the repository-local git variables (and `GIT_NAMESPACE`) from
+  every git call, and takes the leak patterns and exceptions from the host
+  only: an inherited file, else an untracked vault file, so a file in the
+  remote is never read.
 
 ## Threat model
 

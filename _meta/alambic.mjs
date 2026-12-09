@@ -409,9 +409,10 @@ try {
     const json = has('--json')
     const push = has('--push')
     const dryRun = has('--dry-run')
-    if (args.length) throw new Error('usage: alambic nightly [--push] [--dry-run] [--json]')
+    const clone = has('--clone')
+    if (args.length || (clone && !push && !dryRun)) throw new Error('usage: alambic nightly [--push|--dry-run] [--clone] [--json] (--clone needs --push or --dry-run)')
     const { runNightly } = await import('./lib/nightly.mjs')
-    const report = runNightly(ROOT, { push, dryRun })
+    const report = runNightly(ROOT, { push, dryRun, clone })
     if (json) output(report, true)
     else output([`nightly: ${report.ok ? 'ok' : 'failed'}${report.reason ? ` (${report.reason})` : ''}`, ...(report.steps || []).map((step) => `  ${step.ok ? 'ok  ' : 'FAIL'} ${step.name}`), `commit: ${report.commit || 'none'}`, `pushed: ${Boolean(report.pushed)}`].join('\n'))
     if (!report.ok) process.exitCode = 1

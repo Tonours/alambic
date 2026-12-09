@@ -3,7 +3,8 @@
 # would leak what we hunt): supply them per line in a gitignored file
 # ($ALAMBIC_LEAK_PATTERNS_FILE, default .leak-patterns) and/or as newline-
 # separated extended regexes in $ALAMBIC_LEAK_PATTERNS (e.g. a CI secret).
-# ALAMBIC_LEAK_REQUIRED=true turns "no patterns" into a failure.
+# ALAMBIC_LEAK_REQUIRED=true turns "no patterns" into a failure. Exceptions come
+# from $ALAMBIC_LEAK_ALLOW_FILE (default .leak-allow); an empty file allows nothing.
 set -euo pipefail
 ROOT="${1:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)}"
 cd "$ROOT"
@@ -44,9 +45,9 @@ if [ "$count" -gt 0 ]; then
   fi
   # Judge by output, not exit status (xargs batches mask per-batch matches).
   scan > "$hits" || true
-  allow="$ROOT/.leak-allow"
+  allow="${ALAMBIC_LEAK_ALLOW_FILE-$ROOT/.leak-allow}"
   if [ -s "$hits" ] && [ -f "$allow" ]; then
-    awk 'NR == FNR { if ($0 !~ /^[[:space:]]*(#|$)/) keep[++n] = $0; next }
+    awk 'FILENAME == ARGV[1] { if ($0 !~ /^[[:space:]]*(#|$)/) keep[++n] = $0; next }
       { for (i = 1; i <= n; i++) while ((p = index($0, keep[i])) > 0) $0 = substr($0, 1, p - 1) substr($0, p + length(keep[i])); print }' \
       "$allow" "$hits" | { grep -Ei -f "$patterns" || true; } > "$hits.masked"
     mv "$hits.masked" "$hits"

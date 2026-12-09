@@ -424,9 +424,8 @@ export function judgeFreeformContent(root, filePath, text, { freeformBudgetRemai
   }, text, stateHome)
 }
 
-export function freeformDailyBudget(stateHome) {
-  const dir = path.join(alambicStateDir(stateHome), 'sidekick')
-  const file = path.join(dir, 'freeform-budget.json')
+export function freeformDailyBudget(stateHome, env = process.env) {
+  const file = env.ALAMBIC_FREEFORM_BUDGET_FILE || path.join(alambicStateDir(stateHome, env), 'sidekick', 'freeform-budget.json')
   const today = new Date().toISOString().slice(0, 10)
   let data = { date: today, count: 0, max: FREEFORM_DAILY_MAX }
   try {
@@ -446,10 +445,10 @@ export function freeformDailyBudget(stateHome) {
   }
 }
 
-export function consumeFreeformBudget(stateHome) {
-  const budget = freeformDailyBudget(stateHome)
+export function consumeFreeformBudget(stateHome, env = process.env, by = 1) {
+  const budget = freeformDailyBudget(stateHome, env)
   fs.mkdirSync(path.dirname(budget.file), { recursive: true, mode: 0o700 })
-  const next = { date: budget.date, count: budget.count + 1, max: budget.max }
+  const next = { date: budget.date, count: budget.count + by, max: budget.max }
   fs.writeFileSync(budget.file, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
   return next
 }
@@ -575,7 +574,7 @@ function promotionWrite(root, judgment, { body, data, reviewedBy, reviewedAt, ac
   return { mode: 'create', target: targetRel, before: null, after: front, basename }
 }
 
-function archiveInboxSource(root, relativePath, mode, expected, accept = () => true) {
+export function archiveInboxSource(root, relativePath, mode, expected, accept = () => true, env = process.env) {
   const abs = path.join(root, relativePath)
   if (!fs.existsSync(abs)) return null
   const processedDir = vaultDir(root, 'docs/inbox/ai/processed')
@@ -583,7 +582,7 @@ function archiveInboxSource(root, relativePath, mode, expected, accept = () => t
   const base = path.basename(relativePath, ext)
   const names = Array.from({ length: 20 }, (_, attempt) => path.join(processedDir, `${mode}-${base}${attempt ? `-${attempt}` : ''}${ext}`))
   const real = fs.realpathSync.native(processedDir)
-  return moveChecked(abs, names, expected, process.env, (written) => {
+  return moveChecked(abs, names, expected, env, (written) => {
     if (path.dirname(written) !== real) throw new Error('docs/inbox/ai/processed changed during the archive')
     return accept()
   })
@@ -597,6 +596,7 @@ function sourceLooksInspectable(root, source) {
   const candidates = [
     path.join(root, clean),
     path.join(path.dirname(root), clean),
+    ...(process.env.ALAMBIC_SOURCE_SIBLING_DIR ? [path.join(process.env.ALAMBIC_SOURCE_SIBLING_DIR, clean)] : []),
   ]
   return candidates.some((candidate) => fs.existsSync(candidate))
 }
