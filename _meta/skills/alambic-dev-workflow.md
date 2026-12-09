@@ -36,8 +36,8 @@ Skip for trivial edits, pure worktree facts, live prod state, or secrets.
   stays disabled until `ref/shadow-apply-gate.md` passes and
   `ref/current-work.md` unlocks it.
 - Automated `kb/` writes belong to `alambic nightly --push`, run by the
-  LaunchAgent `setup --schedule` installs on the vault owner's machine.
-  Elsewhere, `npm run sidekick` and `_meta/bin/sidekick-autonomous.sh` stay dry-run.
+  scheduled job `setup --schedule --nightly-clone` installs on each machine.
+  Outside that job, `npm run sidekick` and `_meta/bin/sidekick-autonomous.sh` stay dry-run.
 
 ## Entry notes
 

@@ -15,7 +15,7 @@ const DEFAULT_SCHEDULE = '05:15'
 const SCHEDULE_PATTERN = /^([01]?\d|2[0-3]):([0-5]\d)$/
 const SESSION_DIR_VARS = ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'PI_CODING_AGENT_DIR', 'MUSE_HOME', 'OPENCODE_DATA_DIR']
 const TEMPLATES = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../harness')
-export const USAGE = 'usage: alambic setup [--name <slug> [--vault <path>]] [--yes] [--dry-run] [--json] [--harness claude,codex,pi,opencode,cursor,muse|all|detected] [--mcp [--mcp-scope local|project|user] [--mcp-project <dir>]] [--prompt-hook] [--harvest-hook] [--schedule [HH:MM]] [--no-skill] [--no-mcp] [--no-shim] | --status | --uninstall [--only-mcp [--harness claude,codex,opencode,cursor,muse]] [--yes]'
+export const USAGE = 'usage: alambic setup [--name <slug> [--vault <path>]] [--yes] [--dry-run] [--json] [--harness claude,codex,pi,opencode,cursor,muse|all|detected] [--mcp [--mcp-scope local|project|user] [--mcp-project <dir>]] [--prompt-hook] [--harvest-hook] [--schedule [HH:MM] [--nightly-clone]] [--no-skill] [--no-mcp] [--no-shim] | --status | --uninstall [--only-mcp [--harness claude,codex,opencode,cursor,muse]] [--yes]'
 const MCP_SCOPES = ['local', 'project', 'user']
 const NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,30}$/
 const NAMED_MANIFEST = /^setup-([a-z0-9][a-z0-9-]{0,30})\.json$/
@@ -82,7 +82,7 @@ export function detectHarnesses(env, paths = resolvePaths(env)) {
 }
 
 export function parseSetupArgs(argv) {
-  const options = { mode: 'install', yes: false, dryRun: false, json: false, harness: null, name: null, vault: null, mcpScope: null, mcpProject: null, onlyMcp: false, schedule: DEFAULT_SCHEDULE, components: { skill: true, mcp: false, shim: true, hook: false, harvest: false, schedule: false } }
+  const options = { mode: 'install', yes: false, dryRun: false, json: false, harness: null, name: null, vault: null, mcpScope: null, mcpProject: null, onlyMcp: false, schedule: DEFAULT_SCHEDULE, nightlyClone: false, components: { skill: true, mcp: false, shim: true, hook: false, harvest: false, schedule: false } }
   const rest = [...argv]
   while (rest.length) {
     const arg = rest.shift()
@@ -97,6 +97,7 @@ export function parseSetupArgs(argv) {
       if (!SCHEDULE_PATTERN.test(value)) throw new Error(`--schedule expects HH:MM (24h)\n${USAGE}`)
       options.schedule = value
     }
+    else if (arg === '--nightly-clone') options.nightlyClone = true
     else if (arg === '--no-skill') options.components.skill = false
     else if (arg === '--mcp') options.components.mcp = true
     else if (arg === '--no-mcp') options.components.mcp = false
@@ -121,6 +122,7 @@ export function parseSetupArgs(argv) {
       options.harness = value
     } else throw new Error(`unknown setup argument: ${arg}\n${USAGE}`)
   }
+  if (options.nightlyClone && !options.components.schedule) throw new Error(`--nightly-clone needs --schedule (it only changes the scheduled nightly command)\n${USAGE}`)
   if (options.name !== null && !NAME_PATTERN.test(options.name)) throw new Error(`--name must match ${NAME_PATTERN.source}\n${USAGE}`)
   if (options.vault !== null && options.name === null) throw new Error(`--vault needs --name (one named setup per vault)\n${USAGE}`)
   if (options.name !== null && options.components.hook) throw new Error('--prompt-hook is single-owner and stays with the default setup; drop --name or --prompt-hook')
@@ -277,6 +279,7 @@ function recordItem(run, action, preState) {
     ...(action.entryPath ? { entryPath: action.entryPath, container: action.container } : {}),
     ...(action.launchd ? { launchd: action.launchd, schedule: action.schedule } : {}),
     ...(action.systemd ? { systemd: action.systemd, unit: action.unit, schedule: action.schedule } : {}),
+    ...(action.clone ? { clone: true } : {}),
     ...(action.mcpScope ? { mcpScope: action.mcpScope, ...(action.mcpProject ? { mcpProject: action.mcpProject } : {}) } : {}),
     fingerprint: action.fingerprint,
     preState: previous && sameMcpLocation(previous, action) ? previous.preState : preState,
@@ -412,11 +415,13 @@ function unitQuote(value, { exec = false } = {}) {
   return `"${text}"`
 }
 
-function scheduleService(context, stateDir) {
-  const { vault, engine, node, handle, env } = context
+const nightlyCommand = (context, clone) => `exec ${shq(context.node)} ${shq(path.join(context.engine, '_meta/alambic.mjs'))} nightly --push${clone ? ' --clone' : ''} --json`
+
+function scheduleService(context, stateDir, clone) {
+  const { vault, handle, env } = context
   const variables = { ALAMBIC_ROOT: vault, ALAMBIC_STATE_DIR: stateDir, PATH: env.PATH || '/usr/bin:/bin', ...Object.fromEntries(SESSION_DIR_VARS.filter((key) => env[key] && path.isAbsolute(env[key])).map((key) => [key, env[key]])) }
   const shell = path.isAbsolute(env.SHELL || '') ? env.SHELL : '/bin/sh'
-  const command = `exec ${shq(node)} ${shq(path.join(engine, '_meta/alambic.mjs'))} nightly --push --json`
+  const command = nightlyCommand(context, clone)
   return [
     '[Unit]',
     `Description=${handle} nightly`,
@@ -445,12 +450,12 @@ function scheduleTimer(context, schedule) {
   ].join('\n')
 }
 
-function schedulePlist(context, schedule, stateDir) {
-  const { paths, vault, engine, node, handle, env } = context
+function schedulePlist(context, schedule, stateDir, clone) {
+  const { paths, vault, handle, env } = context
   const [hour, minute] = schedule.split(':').map(Number)
   const variables = { ALAMBIC_ROOT: vault, ALAMBIC_STATE_DIR: stateDir, PATH: env.PATH || '/usr/bin:/bin', ...Object.fromEntries(SESSION_DIR_VARS.filter((key) => env[key] && path.isAbsolute(env[key])).map((key) => [key, env[key]])) }
   const log = path.join(paths.logs, `${handle}.nightly.log`)
-  const command = `exec ${shq(node)} ${shq(path.join(engine, '_meta/alambic.mjs'))} nightly --push --json`
+  const command = nightlyCommand(context, clone)
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
@@ -547,12 +552,14 @@ export function desiredItems(context, selection) {
   if (components.schedule && scheduler(context.env) === 'systemd') {
     const schedule = selection.schedule || DEFAULT_SCHEDULE
     const unit = systemdUnit(handle)
-    const common = { harnesses: ['systemd'], kind: 'schedule', type: 'file', mode: 0o644, unit: `${unit}.timer`, schedule }
-    items.push({ ...common, id: 'systemd:service', systemd: 'service', target: path.join(paths.systemdUser, `${unit}.service`), content: scheduleService(context, stateDir) })
+    const clone = Boolean(selection.clone)
+    const common = { harnesses: ['systemd'], kind: 'schedule', type: 'file', mode: 0o644, unit: `${unit}.timer`, schedule, ...(clone ? { clone } : {}) }
+    items.push({ ...common, id: 'systemd:service', systemd: 'service', target: path.join(paths.systemdUser, `${unit}.service`), content: scheduleService(context, stateDir, clone) })
     items.push({ ...common, id: 'systemd:timer', systemd: 'timer', target: path.join(paths.systemdUser, `${unit}.timer`), content: scheduleTimer(context, schedule) })
   } else if (components.schedule) {
     const schedule = selection.schedule || DEFAULT_SCHEDULE
-    items.push({ id: 'launchd:schedule', harnesses: ['launchd'], kind: 'schedule', type: 'file', target: path.join(paths.launchAgents, `${launchdLabel(handle)}.plist`), content: schedulePlist(context, schedule, stateDir), mode: 0o644, launchd: launchdLabel(handle), schedule })
+    const clone = Boolean(selection.clone)
+    items.push({ id: 'launchd:schedule', harnesses: ['launchd'], kind: 'schedule', type: 'file', target: path.join(paths.launchAgents, `${launchdLabel(handle)}.plist`), content: schedulePlist(context, schedule, stateDir, clone), mode: 0o644, launchd: launchdLabel(handle), schedule, ...(clone ? { clone } : {}) })
   }
   if (components.hook) {
     const values = { NODE: jsString(node), HOOK: jsString(path.join(vault, HOOK_SCRIPT)) }
@@ -662,6 +669,9 @@ export function planSetup(context, selection) {
     warnings.push('codex hook stays pending-trust until you approve it in codex /hooks')
   }
   if (selection.components.schedule && scheduler(context.env) === 'systemd' && !lingerEnabled(context)) warnings.push(LINGER_WARNING)
+  const scheduleItem = actions.find((action) => action.kind === 'schedule' && recorded.has(action.id))
+  const wasClone = Boolean(scheduleItem && recorded.get(scheduleItem.id).clone)
+  if (scheduleItem && wasClone !== Boolean(scheduleItem.clone)) warnings.push(wasClone ? 'schedule switches from nightly --clone to nightly --push; pass --nightly-clone to keep clone mode' : 'schedule switches from nightly --push to nightly --clone')
   if (selection.components.harvest && !selection.harnesses.includes('claude')) warnings.push('the harvest hook is Claude-only; select the claude harness (Codex, Pi, Muse and Opencode sessions are picked up by nightly)')
   if (selection.components.mcp && selection.harnesses.includes('pi')) warnings.push('pi has no MCP support; pi gets the skill (and the hook when selected)')
   if (selection.components.mcp && selection.harnesses.includes('muse')) warnings.push('muse has no MCP support; muse gets the skill')
@@ -837,7 +847,7 @@ export function setupStatus(context, selection = null) {
   const recorded = context.manifest.items
   const items = recorded.map((entry) => {
     const { state, reason } = itemState(context, entry)
-    return { id: entry.id, kind: entry.kind, target: entry.target, ...(entry.entryPath ? { entryPath: entry.entryPath } : {}), state, ...(reason ? { reason } : {}) }
+    return { id: entry.id, kind: entry.kind, target: entry.target, ...(entry.entryPath ? { entryPath: entry.entryPath } : {}), ...(entry.clone ? { clone: true } : {}), state, ...(reason ? { reason } : {}) }
   })
   const wanted = selection ? {
     ...selection,
@@ -848,6 +858,7 @@ export function setupStatus(context, selection = null) {
     recordedMcpOnly: true,
     components: Object.fromEntries(COMPONENTS.map((component) => [component, recorded.some((item) => item.kind === component)])),
     schedule: recorded.find((item) => item.launchd || item.systemd)?.schedule,
+    clone: recorded.some((item) => (item.launchd || item.systemd) && item.clone),
   }
   for (const item of desiredItems(context, wanted)) {
     const known = items.find((entry) => entry.id === item.id)
@@ -1073,7 +1084,7 @@ export async function runSetup({ vault, args, env = process.env, stdin = process
     else {
       const lines = [`${context.handle} setup status: ${status.installed ? 'installed' : 'not installed'}`, `manifest: ${status.manifest}`]
       if (status.otherVault) lines.push(`warning: manifest points to another vault: ${status.otherVault}`)
-      for (const item of status.items) lines.push(`  ${item.state.padEnd(13)} ${item.id.padEnd(14)} ${where(item)}`)
+      for (const item of status.items) lines.push(`  ${item.state.padEnd(13)} ${item.id.padEnd(14)} ${where(item)}${item.clone ? ' [nightly --clone]' : ''}`)
       for (const warning of status.warnings || []) lines.push(`warning: ${warning}`)
       print(lines.join('\n'))
     }
@@ -1092,7 +1103,7 @@ export async function runSetup({ vault, args, env = process.env, stdin = process
     return report.items.some((item) => ['kept', 'failed', 'changed-during-setup'].includes(item.result)) ? 1 : 0
   }
 
-  let selection = { harnesses: selectHarnesses(options.harness, detection), components: { ...options.components }, schedule: options.schedule, mcpScope: options.mcpScope, mcpProject: options.mcpProject }
+  let selection = { harnesses: selectHarnesses(options.harness, detection), components: { ...options.components }, schedule: options.schedule, clone: options.nightlyClone, mcpScope: options.mcpScope, mcpProject: options.mcpProject }
   const interactive = tty && !options.yes && !options.dryRun && !options.json
   if (interactive) {
     const { runPicker } = await import('./checkbox.mjs')
@@ -1102,7 +1113,7 @@ export async function runSetup({ vault, args, env = process.env, stdin = process
       return 130
     }
     const checked = new Set(rows.filter((row) => row.checked).map((row) => row.id))
-    selection = { harnesses: HARNESSES.filter((harness) => checked.has(harness)), components: Object.fromEntries(COMPONENTS.map((component) => [component, checked.has(component)])), schedule: options.schedule, mcpScope: options.mcpScope, mcpProject: options.mcpProject }
+    selection = { harnesses: HARNESSES.filter((harness) => checked.has(harness)), components: Object.fromEntries(COMPONENTS.map((component) => [component, checked.has(component)])), schedule: options.schedule, clone: options.nightlyClone, mcpScope: options.mcpScope, mcpProject: options.mcpProject }
   }
   if ((options.mcpScope || options.mcpProject) && (!selection.harnesses.includes('claude') || !selection.components.mcp)) throw new Error('--mcp-scope and --mcp-project need the Claude MCP component selected')
   const dryRun = options.dryRun || (!interactive && !options.yes)
