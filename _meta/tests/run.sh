@@ -42,6 +42,7 @@ node "$ROOT/_meta/tests/doctor.mjs" "$ROOT"
 node "$ROOT/_meta/tests/ab-task-unit.mjs" "$ROOT"
 "$ROOT/_meta/tests/engine-sync.sh"
 python3 -I "$ROOT/_meta/tests/checkbox-pty.py" "$ROOT"
+python3 -I "$ROOT/_meta/tests/review-queue-pty.py" "$ROOT"
 "$ROOT/_meta/alambic" eval --suite attention-ranking
 "$ROOT/_meta/alambic" eval --suite attention-compile
 "$ROOT/_meta/alambic" eval --suite lint

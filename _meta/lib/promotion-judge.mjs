@@ -277,13 +277,25 @@ export function planInboxPromotion(root, relativePath, { stateHome } = {}) {
   return promotionPlan(root, relative, readRaw(root, relative), stateHome)
 }
 
-export function reviewInbox(root, relativePath, { decision, reason, tty = false, stateHome } = {}) {
+export function reviewReasonError(reason) {
+  if (!String(reason || '').trim()) return 'review decision requires accept|reject and a non-empty reason'
+  if (reason.length > 500 || scanUnsafe(reason).length) return 'review reason is unsafe or exceeds 500 characters'
+  if (isRefusedReviewReason(reason)) return 'review reason must not start with oracle:'
+  return null
+}
+
+export function planInboxText(root, relativePath, text, { stateHome } = {}) {
+  return promotionPlan(root, inboxRelative(root, relativePath), text, stateHome)
+}
+
+export function reviewInbox(root, relativePath, { decision, reason, tty = false, stateHome, expectedSha256 } = {}) {
   const relative = inboxRelative(root, relativePath)
-  if (!['accept', 'reject'].includes(decision) || !String(reason || '').trim()) throw new Error('review decision requires accept|reject and a non-empty reason')
-  if (reason.length > 500 || scanUnsafe(reason).length) throw new Error('review reason is unsafe or exceeds 500 characters')
-  if (isRefusedReviewReason(reason)) throw new Error('review reason must not start with oracle:')
+  if (!['accept', 'reject'].includes(decision)) throw new Error('review decision requires accept|reject and a non-empty reason')
+  const reasonError = reviewReasonError(reason)
+  if (reasonError) throw new Error(reasonError)
   if (decision === 'accept' && !tty) throw new Error('review --inbox accept needs an interactive terminal (human review)')
   const text = readRaw(root, relative)
+  if (expectedSha256 !== undefined && sha256(text) !== expectedSha256) throw Object.assign(new Error('the draft changed after it was shown; no receipt written'), { code: 'draft-changed' })
   if (scanUnsafe(text).length) throw new Error('inbox note contains unsafe content')
   const { data } = parseMarkdownText(text)
   const sessionOrigin = isSessionOrigin(data, relative)

@@ -480,6 +480,15 @@ try {
     if (json) output(report, true)
     else output([`nightly: ${report.ok ? 'ok' : 'failed'}${report.reason ? ` (${report.reason})` : ''}`, ...(report.steps || []).map((step) => `  ${step.ok ? 'ok  ' : 'FAIL'} ${step.name}`), `commit: ${report.commit || 'none'}`, `pushed: ${Boolean(report.pushed)}`].join('\n'))
     if (!report.ok) process.exitCode = 1
+  } else if (command === 'review' && args.includes('--queue')) {
+    if (!humanTerminal() || !process.stdout.isTTY) throw new Error('review --queue needs an interactive terminal on stdin and stdout (human review)')
+    has('--queue')
+    if (args.length) throw new Error('usage: alambic review --queue')
+    const { stateInsideVault } = await import('./lib/harvest.mjs')
+    if (stateInsideVault(ROOT)) throw new Error('the alambic state directory must live outside the vault')
+    const { runReviewQueue } = await import('./lib/review-queue.mjs')
+    const report = await runReviewQueue(ROOT, { input: process.stdin, output: process.stdout, tty: true })
+    output(`queue: ${report.accepted} accepted, ${report.rejected} rejected, ${report.skipped} skipped${report.quit ? ', quit' : ''}`)
   } else if (command === 'review' && args.includes('--inbox')) {
     const json = has('--json')
     const inboxFile = option('--inbox', '')
