@@ -370,6 +370,25 @@ npm run eval:freeze                      # after re-authoring: re-hash, re-measu
 node _meta/tests/mcp-bench.mjs . _meta/evals/probes-v2.jsonl --runs 3   # MCP-path latency + quality (needs the key)
 ```
 
+`_meta/tests/ab-task.mjs` measures task-level value: does an answer improve
+when it gets the engine's context pack? It is not part of `npm test` because a
+real run spends model calls.
+
+```bash
+node _meta/tests/ab-task.mjs <vault-root> [--probes FILE] [--n 12] [--answerer CMD] [--grader CMD] [--out FILE] [--seed S]
+```
+
+For each of the first `n` probes (default `_meta/evals/probes-v2.jsonl` in the
+vault root) it asks the answerer twice, with the question alone and with the
+context pack, then one grader call scores both answers blind (order randomized
+by the seed, labels A/B) against the expected notes, 0 to 5 each. That is 3
+calls per probe, 36 for `n=12`; it refuses to start above a hard cap of 40.
+Answerer and grader default to the harvest distiller command (`claude -p`
+without tools) and receive the prompt on stdin through `/bin/sh -c`. A grader
+answer that does not parse is recorded as a failure, never guessed. Probes without an id, with a duplicate id, with `abstain: true` or without expected notes are rejected or recorded as failures. Answers are stripped of `kb/`, `ref/` and `docs/` path citations before grading. The `context` call keeps the normal engine environment, so the report records `typesafe_key_set`, the retrieval backends and `pack_empty` per probe; an empty pack is a real with-context arm. The JSON
+report lists the commands, `n`, `seed`, per-probe scores (unblinded), the mean
+with and without context, and the call count.
+
 The retrieval sets in `_meta/evals/` are labeled against the starter notes and
 frozen by sha256, together with the probes-v2 floor. They catch regressions on
 those notes; they say nothing about quality on yours. Once a label points at a
