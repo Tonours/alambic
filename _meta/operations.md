@@ -256,6 +256,69 @@ One run:
    commits exactly the tree the gates checked, on top of the HEAD preflight
    validated, and pushes that one commit. Any red gate means no commit.
 
+### Publishing from a per-run clone
+
+`alambic nightly --push --clone` (or `--dry-run --clone`) publishes without
+touching the vault checkout, so a dirty or behind working tree no longer stops
+the run. `--clone` alone is refused. Under the harvest lock the run:
+
+1. removes `harvest/nightly-clone` in the state dir, the only path it ever
+   deletes, and drops every repository-local git variable (`GIT_DIR`,
+   `GIT_OBJECT_DIRECTORY`, ... as listed by `git rev-parse --local-env-vars`)
+   from the environment of every git call and child step;
+2. runs harvest scan and distill on the vault. Their drafts stay in the vault
+   inbox whatever happens next;
+3. clones the vault's `origin` (and its `pushurl`, a relative path being
+   resolved against the vault root) at its default branch, with symbolic links
+   and git-lfs smudging off. Any tracked symbolic link, or `kb`, `ref`, `docs`
+   or `_meta` resolving outside the clone, ends the run red before any write.
+   The vault's
+   `harvest-*.md` drafts (regular files, never through a link) are copied into
+   the clone inbox;
+4. copies the freeform budget file into the clone's `.git` and runs enrich,
+   sidekick, the gates, commit and push there. The sidekick spends from the
+   copy through `ALAMBIC_FREEFORM_BUDGET_FILE`, and a source path is also
+   resolved beside the vault through `ALAMBIC_SOURCE_SIBLING_DIR`. Clone mode
+   sets both variables for its child steps. The leak gate reads its patterns
+   and exceptions from the host only: the configured
+   `ALAMBIC_LEAK_PATTERNS_FILE` / `ALAMBIC_LEAK_ALLOW_FILE`, else the vault's
+   `.leak-patterns` / `.leak-allow`, and only when git does not track that
+   file in the vault (a tracked one arrives from the remote and counts as
+   absent). A host without a pattern or exception file passes an empty one, and
+   an empty exception file allows nothing. Files of that name in the clone are
+   never read;
+5. when the attempt ends `ok`, archives, in the vault, each copied draft the
+   clone archived, if it is still a regular file with the same bytes, then
+   charges the real budget with the attempt's promotions. A failure of either
+   lands in the report (`archive_failed`, `charge_failed`) and never turns a
+   pushed run red. A push that errors on the client but landed (`ls-remote`
+   shows our commit) takes the same path and is reported as
+   `push: landed after error`. Before the push it writes
+   `harvest/nightly-clone-pending-<vault hash>.json` in the state dir (the pushed commit,
+   each copied draft's path and sha256, the budget to charge) and deletes it
+   after the archive and the charge. A run that ends before the push, a killed
+   one included, changes nothing in the vault and spends no budget. If a kill
+   lands after the push, the next `--clone` run (never a dry run) finds the
+   record after removing the stale clone, and checks in a fresh clone whether
+   the commit is reachable from the default branch. If it is, the run archives
+   the drafts that still have the recorded bytes and charges the budget once;
+   if not, it discards the record. When the check itself fails (the clone
+   fails) the record stays and the run ends red with
+   `pending publication not settled`, before any draft is copied. A kill after
+   the charge but before the record is deleted charges again, the safe
+   direction. The report carries `settled_previous`;
+6. when the push is rejected because upstream moved, removes the clone and
+   repeats steps 3 to 5 once. A second rejection ends red with `push race`;
+7. removes the clone.
+
+With more than one `remote.origin.pushurl` the run ends red before publishing;
+with one, the push-race check asks that URL. A run with no host leak patterns
+reports `leak_patterns: none`, and `ALAMBIC_LEAK_REQUIRED=true` still fails it.
+
+The vault's tracked files, index and `HEAD` are never written, and no commit is
+recorded for a later resume. Other untracked inbox files are not published.
+Without `--clone` nothing changes.
+
 ### Your edits are never overwritten
 
 A file you edit during the run is never overwritten. The run refuses it, or
