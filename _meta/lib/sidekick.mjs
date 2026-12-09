@@ -68,6 +68,30 @@ export function dedupeCanChange(judgment) {
   return failed.length === 0 && judgment.mode === 'create'
 }
 
+const AI_LANE = 'docs/inbox/ai/'
+const MANUAL_LANE = 'docs/inbox/manual/'
+
+/**
+ * The sidekick promotes from the ai lane only. A manual note is a candidate
+ * solely once a human accepted its current bytes with `review --inbox`.
+ * A symlinked file or directory on the way never counts as in the lane.
+ */
+function inAutonomousLane(root, file) {
+  const relative = path.relative(root, file).split(path.sep).join('/')
+  if (!relative.startsWith(AI_LANE) && !relative.startsWith(MANUAL_LANE)) return false
+  try {
+    let current = root
+    for (const part of relative.split('/')) {
+      current = path.join(current, part)
+      if (fs.lstatSync(current).isSymbolicLink()) return false
+    }
+    if (relative.startsWith(AI_LANE)) return true
+    return readInboxReceipt(undefined, fs.readFileSync(file, 'utf8'))?.decision === 'accept'
+  } catch {
+    return false
+  }
+}
+
 function awaitsReview(root, file) {
   try {
     const text = fs.readFileSync(file, 'utf8')
@@ -229,8 +253,8 @@ export async function runSidekick(root, {
   let remaining = budget.remaining
   try {
     const staged = listStagedMarkdown(root)
-      .filter((file) => file.includes(`${path.sep}inbox${path.sep}`))
       .filter((file) => !file.includes(`${path.sep}processed${path.sep}`))
+      .filter((file) => inAutonomousLane(root, file))
     const recordNoop = (judgment) => {
       const result = dryRun || !applyFreeform ? null : archiveNoop(root, judgment)
       if (result?.ok && judgment.session_origin) bumpMetrics(null, { noop: 1 })

@@ -480,6 +480,12 @@ same code that applies it.
   promotes the draft. When the judge would promote nothing (unsafe, too thin,
   already covered), the command says so instead of announcing a promotion.
 
+The sidekick's autonomous lane is `docs/inbox/ai/`. It ignores a file under
+`docs/inbox/manual/` until a human accepted its current bytes with
+`review --inbox`; the next `sidekick --apply-freeform` then promotes it. Other
+inbox folders, symlinked files or folders, and staged roots outside the vault
+(`ALAMBIC_STAGED`) are always ignored.
+
 Session drafts never reach `kb/` without an accept receipt from an interactive
 `review`, bound to the file's sha256. The TTY check keeps scripts out, not a
 determined local process: never let an agent run `review --inbox`. A draft the

@@ -515,7 +515,7 @@ export function applyFreeformPromote(root, judgment, { stateHome } = {}) {
   const { data, body } = parseMarkdownText(text)
   if (scanUnsafe(text).length) return { ok: false, error: 'unsafe-source' }
   const receipt = readInboxReceipt(stateHome, text)
-  if (isSessionOrigin(data, judgment.path) && receipt?.decision !== 'accept') return { ok: false, error: 'review-required', path: judgment.path }
+  if ((isSessionOrigin(data, judgment.path) || judgment.path.startsWith('docs/inbox/manual/')) && receipt?.decision !== 'accept') return { ok: false, error: 'review-required', path: judgment.path }
   const write = promotionWrite(root, judgment, { body, data, today, ...reviewerFields(receipt, { human: false, today }) })
   const targetAbs = path.join(root, write.target)
   if (write.mode === 'update') {

@@ -504,5 +504,143 @@ tags:
   }
 }
 
+// Autonomous lane: the sidekick promotes from docs/inbox/ai only; manual notes wait for review --inbox.
+{
+  const { applyFreeformPromote, reviewInbox, writeInboxReceipt } = await import('../lib/promotion-judge.mjs')
+  const priorState = process.env.ALAMBIC_STATE_DIR
+  const laneRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'alambic-sidekick-lane-'))
+  const laneVault = path.join(laneRoot, 'vault')
+  process.env.ALAMBIC_STATE_DIR = path.join(laneRoot, 'state')
+  const covered = 'The retry budget and the backoff jitter keep the sync worker stable when the network flaps during a long import. '.repeat(2).trim()
+  const kbNote = (title, summary, text) => `---
+type: finding
+status: verified
+summary: "${summary}"
+sources:
+  - "https://docs.example.org/${title}"
+created: 2026-10-07
+updated: 2026-10-07
+tags:
+  - sync
+---
+
+# ${title}
+
+${text}
+`
+  const draft = (title, summary, text) => `---
+type: finding
+status: draft
+summary: "${summary}"
+sources:
+  - "https://docs.example.org/${title}"
+created: 2026-10-07
+updated: 2026-10-07
+tags:
+  - sync
+---
+
+# ${title}
+
+${text}
+`
+  const promotable = (word) => `${word} stage uses a bounded queue and explicit acknowledgements. `.repeat(5)
+  const options = { dryRun: false, applyStructural: false, applyFreeform: true, seedProposals: false, writePulse: false }
+  try {
+    for (const dir of ['kb', 'ref', 'docs/inbox/ai', 'docs/inbox/manual', 'docs/inbox/other', '_meta']) fs.mkdirSync(path.join(laneVault, dir), { recursive: true })
+    fs.copyFileSync(path.join(ROOT, '_meta/note.schema.json'), path.join(laneVault, '_meta/note.schema.json'))
+    fs.copyFileSync(path.join(ROOT, 'ref/knowledge-health.base'), path.join(laneVault, 'ref/knowledge-health.base'))
+    for (const file of ['CLAUDE.md', 'AGENTS.md', 'README.md']) fs.writeFileSync(path.join(laneVault, file), '# t\n')
+    fs.writeFileSync(path.join(laneVault, 'package.json'), '{}\n')
+    fs.writeFileSync(path.join(laneVault, 'kb/_index.md'), '---\ntype: reference\nstatus: verified\nsummary: "Index for the lane fixture"\ncreated: 2026-10-07\nupdated: 2026-10-07\ntags:\n  - index\n---\n\n# Index\n\n## Active durable notes\n\n- [[sync-worker]]\n')
+    fs.writeFileSync(path.join(laneVault, 'kb/sync-worker.md'), kbNote('sync-worker', 'Sync worker retry budget and backoff jitter keep imports stable', covered))
+    const files = {
+      aiNote: ['docs/inbox/ai/queue-stage.md', draft('queue-stage', 'Quasar ingest queue stage uses bounded queues and acknowledgements', promotable('quasar'))],
+      manualNote: ['docs/inbox/manual/pulsar-stage.md', draft('pulsar-stage', 'Pulsar export stage uses bounded queues and acknowledgements', promotable('pulsar'))],
+      otherNote: ['docs/inbox/other/nebula-stage.md', draft('nebula-stage', 'Nebula relay stage uses bounded queues and acknowledgements', promotable('nebula'))],
+      manualNoop: ['docs/inbox/manual/covered.md', draft('sync-worker', 'Sync worker retry budget and backoff jitter keep imports stable', covered)],
+      aiNoop: ['docs/inbox/ai/covered-ai.md', draft('sync-worker', 'Sync worker retry budget and backoff jitter keep imports stable', covered)],
+    }
+    for (const [rel, text] of Object.values(files)) fs.writeFileSync(path.join(laneVault, rel), text)
+    const bytes = (rel) => fs.readFileSync(path.join(laneVault, rel))
+    const manualNoopJudged = judgeFreeformNote(laneVault, path.join(laneVault, files.manualNoop[0]))
+    assert(manualNoopJudged.decision === 'noop', `fixture manual note must judge noop on its own, got ${manualNoopJudged.decision}`)
+    assert(judgeFreeformNote(laneVault, path.join(laneVault, files.manualNote[0])).decision === 'auto_apply', 'the judge itself must still accept manual notes for human review')
+
+    const outsideNote = path.join(laneRoot, 'outside.md')
+    const outsideText = draft('zenith-stage', 'Zenith sink stage uses bounded queues and acknowledgements', promotable('zenith'))
+    fs.writeFileSync(outsideNote, outsideText)
+    fs.symlinkSync('../manual/pulsar-stage.md', path.join(laneVault, 'docs/inbox/ai/link-manual.md'))
+    fs.symlinkSync(outsideNote, path.join(laneVault, 'docs/inbox/ai/link-outside.md'))
+    fs.symlinkSync('../other', path.join(laneVault, 'docs/inbox/ai/linkdir'))
+    const dry = await runSidekick(laneVault, { ...options, dryRun: true })
+    assert(!JSON.stringify(dry).includes('docs/inbox/ai/link'), 'symlinked files and folders are never judged')
+    const listed = JSON.stringify(dry)
+    assert(!listed.includes('docs/inbox/manual/') && !listed.includes('docs/inbox/other/'), 'dry-run must not list manual or other lane files')
+    assert(listed.includes('docs/inbox/ai/queue-stage.md'), 'dry-run still lists the ai lane')
+
+    const run = await runSidekick(laneVault, options)
+    assert(run.ok === true && !run.aborted, `lane run should succeed: ${run.aborted || run.message || ''}`)
+    assert(!fs.existsSync(path.join(laneVault, files.aiNote[0])), 'the ai note is promoted and removed')
+    assert(!fs.existsSync(path.join(laneVault, files.aiNoop[0])) && fs.existsSync(path.join(laneVault, 'docs/inbox/ai/processed/noop-covered-ai.md')), 'an ai noop is still archived')
+    for (const key of ['manualNote', 'otherNote', 'manualNoop']) {
+      assert(bytes(files[key][0]).equals(Buffer.from(files[key][1])), `${files[key][0]} must stay in place, byte-identical`)
+    }
+    assert(!fs.existsSync(path.join(laneVault, 'docs/inbox/manual/processed')), 'nothing is archived from the manual lane')
+    const kbText = () => fs.readdirSync(path.join(laneVault, 'kb')).map((name) => fs.readFileSync(path.join(laneVault, 'kb', name), 'utf8')).join('\n')
+    assert(kbText().includes('quasar stage'), 'the ai note reaches kb')
+    assert(!kbText().includes('pulsar stage') && !kbText().includes('nebula stage'), 'manual and other-lane notes never reach kb')
+
+    assert(!kbText().includes('zenith stage'), 'a link to a file outside the vault is never promoted')
+    assert(fs.lstatSync(path.join(laneVault, 'docs/inbox/ai/link-outside.md')).isSymbolicLink() && fs.readFileSync(outsideNote, 'utf8') === outsideText, 'linked targets stay in place and untouched')
+
+    const forged = judgeFreeformNote(laneVault, path.join(laneVault, files.manualNote[0]))
+    assert(applyFreeformPromote(laneVault, forged).error === 'review-required', 'apply refuses a manual note without an accept receipt for its bytes')
+    assert(bytes(files.manualNote[0]).equals(Buffer.from(files.manualNote[1])), 'the refused apply leaves the note in place')
+
+    const staleManual = ['docs/inbox/manual/stale.md', draft('stale-stage', 'Stale relay stage uses bounded queues and acknowledgements', promotable('stale'))]
+    fs.writeFileSync(path.join(laneVault, staleManual[0]), staleManual[1])
+    reviewInbox(laneVault, staleManual[0], { decision: 'accept', reason: 'checked by hand', tty: true })
+    const editedManual = staleManual[1].replace('updated: 2026-10-07', 'updated: 2026-10-08')
+    fs.writeFileSync(path.join(laneVault, staleManual[0]), editedManual)
+    const rejectManual = ['docs/inbox/manual/rejected-receipt.md', draft('rejected-stage', 'Rejected relay stage uses bounded queues and acknowledgements', promotable('rejected'))]
+    fs.writeFileSync(path.join(laneVault, rejectManual[0]), rejectManual[1])
+    writeInboxReceipt(undefined, { inboxPath: rejectManual[0], text: rejectManual[1], decision: 'reject', reason: 'not wanted' })
+    const externalRoot = path.join(laneRoot, 'external')
+    fs.mkdirSync(path.join(externalRoot, 'ai'), { recursive: true })
+    const externalFile = path.join(externalRoot, 'ai/stage.md')
+    const externalText = draft('external-stage', 'External relay stage uses bounded queues and acknowledgements', promotable('external'))
+    fs.writeFileSync(externalFile, externalText)
+    const priorStaged = process.env.ALAMBIC_STAGED
+    process.env.ALAMBIC_STAGED = externalRoot
+    try {
+      const external = await runSidekick(laneVault, options)
+      assert(external.ok === true, 'run with an external staged root should succeed')
+    } finally {
+      if (priorStaged === undefined) delete process.env.ALAMBIC_STAGED
+      else process.env.ALAMBIC_STAGED = priorStaged
+    }
+    assert(fs.readFileSync(externalFile, 'utf8') === externalText && !kbText().includes('external stage'), 'a staged root outside the vault is neither judged nor moved')
+    await runSidekick(laneVault, options)
+    assert(bytes(staleManual[0]).equals(Buffer.from(editedManual)) && !kbText().includes('stale stage'), 'a receipt for older bytes is not a candidate')
+    assert(bytes(rejectManual[0]).equals(Buffer.from(rejectManual[1])) && !kbText().includes('rejected stage'), 'a reject receipt is not a candidate')
+
+    fs.rmSync(path.join(laneVault, 'docs/inbox/ai/link-manual.md'))
+    const accepted = reviewInbox(laneVault, files.manualNote[0], { decision: 'accept', reason: 'checked by hand', tty: true })
+    assert(['create', 'update'].includes(accepted.plan.action), `review --inbox still plans a manual note: ${JSON.stringify(accepted.plan)}`)
+    const afterAccept = await runSidekick(laneVault, options)
+    assert(afterAccept.ok === true, `run after accept should succeed: ${afterAccept.aborted || afterAccept.message || ''} ${JSON.stringify(afterAccept.validation || {}).slice(0, 600)}`)
+    assert(!fs.existsSync(path.join(laneVault, files.manualNote[0])), 'a human-accepted manual note is promoted')
+    assert(kbText().includes('pulsar stage'), 'the accepted manual note reaches kb')
+    assert(bytes(files.otherNote[0]).equals(Buffer.from(files.otherNote[1])), 'an unreviewed other-lane note stays untouched')
+    const rejected = reviewInbox(laneVault, files.manualNoop[0], { decision: 'reject', reason: 'not needed', tty: true })
+    assert(rejected.decision === 'reject' && !fs.existsSync(path.join(laneVault, files.manualNoop[0])), 'a human reject still archives a manual note')
+  } finally {
+    if (priorState === undefined) delete process.env.ALAMBIC_STATE_DIR
+    else process.env.ALAMBIC_STATE_DIR = priorState
+    fs.rmSync(laneRoot, { recursive: true, force: true })
+  }
+}
+
 fs.rmSync(tmp, { recursive: true, force: true })
 if (!process.exitCode) process.stdout.write('sidekick tests: ok\n')
