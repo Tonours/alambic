@@ -54,6 +54,7 @@ export function resolvePaths(env, name = null) {
     agentsSkills: path.join(home, '.agents/skills'),
     binDir: path.join(home, '.local/bin'),
     launchAgents: path.join(home, 'Library/LaunchAgents'),
+    systemdUser: path.join(xdgConfig, 'systemd/user'),
     logs: path.join(home, 'Library/Logs'),
     xdgState,
     manifest: path.join(xdgState, 'alambic', name ? `setup-${name}.json` : 'setup.json'),
@@ -275,6 +276,7 @@ function recordItem(run, action, preState) {
     target: action.target,
     ...(action.entryPath ? { entryPath: action.entryPath, container: action.container } : {}),
     ...(action.launchd ? { launchd: action.launchd, schedule: action.schedule } : {}),
+    ...(action.systemd ? { systemd: action.systemd, unit: action.unit, schedule: action.schedule } : {}),
     ...(action.mcpScope ? { mcpScope: action.mcpScope, ...(action.mcpProject ? { mcpProject: action.mcpProject } : {}) } : {}),
     fingerprint: action.fingerprint,
     preState: previous && sameMcpLocation(previous, action) ? previous.preState : preState,
@@ -401,6 +403,47 @@ function renderTemplate(relative, values) {
 const jsString = (value) => JSON.stringify(String(value)).slice(1, -1)
 const xml = (value) => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 export const launchdLabel = (handle) => `dev.alambic.${handle}.nightly`
+export const systemdUnit = (handle) => `${handle}-nightly`
+const scheduler = (env) => (env.ALAMBIC_LAUNCHCTL ? 'launchd' : env.ALAMBIC_SYSTEMCTL ? 'systemd' : process.platform === 'linux' ? 'systemd' : 'launchd')
+
+function unitQuote(value, { exec = false } = {}) {
+  let text = String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r').replace(/%/g, '%%')
+  if (exec) text = text.replace(/\$/g, () => '$$')
+  return `"${text}"`
+}
+
+function scheduleService(context, stateDir) {
+  const { vault, engine, node, handle, env } = context
+  const variables = { ALAMBIC_ROOT: vault, ALAMBIC_STATE_DIR: stateDir, PATH: env.PATH || '/usr/bin:/bin', ...Object.fromEntries(SESSION_DIR_VARS.filter((key) => env[key] && path.isAbsolute(env[key])).map((key) => [key, env[key]])) }
+  const shell = path.isAbsolute(env.SHELL || '') ? env.SHELL : '/bin/sh'
+  const command = `exec ${shq(node)} ${shq(path.join(engine, '_meta/alambic.mjs'))} nightly --push --json`
+  return [
+    '[Unit]',
+    `Description=${handle} nightly`,
+    '',
+    '[Service]',
+    'Type=oneshot',
+    ...Object.entries(variables).map(([key, value]) => `Environment=${unitQuote(`${key}=${value}`)}`),
+    `ExecStart=${unitQuote(shell, { exec: true })} ${unitQuote('-lc', { exec: true })} ${unitQuote(command, { exec: true })}`,
+    '',
+  ].join('\n')
+}
+
+function scheduleTimer(context, schedule) {
+  const [hour, minute] = schedule.split(':')
+  return [
+    '[Unit]',
+    `Description=${context.handle} nightly timer`,
+    '',
+    '[Timer]',
+    `OnCalendar=*-*-* ${hour.padStart(2, '0')}:${minute}:00`,
+    'Persistent=true',
+    '',
+    '[Install]',
+    'WantedBy=timers.target',
+    '',
+  ].join('\n')
+}
 
 function schedulePlist(context, schedule, stateDir) {
   const { paths, vault, engine, node, handle, env } = context
@@ -435,6 +478,28 @@ function launchctl(context, argv) {
   return { ok: result.status === 0, status: result.status ?? result.signal }
 }
 const launchDomain = () => `gui/${process.getuid()}`
+
+function systemctl(context, argv) {
+  const binary = context.env.ALAMBIC_SYSTEMCTL || 'systemctl'
+  const result = spawnSync(binary, ['--user', ...argv], { env: context.env, encoding: 'utf8', timeout: 30_000, stdio: ['ignore', 'pipe', 'pipe'] })
+  return { ok: result.status === 0, status: result.status ?? result.signal }
+}
+
+function managerReachable(context) {
+  context.managerReachable ??= systemctl(context, ['show', '--property=Version']).ok
+  return context.managerReachable
+}
+
+function timerLoaded(context, unit) {
+  return systemctl(context, ['is-enabled', unit]).ok && systemctl(context, ['is-active', unit]).ok
+}
+
+function lingerEnabled(context) {
+  const binary = context.env.ALAMBIC_LOGINCTL || 'loginctl'
+  const result = spawnSync(binary, ['show-user', String(process.getuid()), '--property=Linger', '--value'], { env: context.env, encoding: 'utf8', timeout: 30_000, stdio: ['ignore', 'pipe', 'pipe'] })
+  return result.status === 0 && result.stdout.trim() === 'yes'
+}
+const LINGER_WARNING = 'systemd user timers stop at logout unless lingering is on; run: loginctl enable-linger'
 
 function hookCommand(context, format) {
   return `${shq(context.node)} ${shq(path.join(context.vault, HOOK_SCRIPT))} --format ${format}`
@@ -479,7 +544,13 @@ export function desiredItems(context, selection) {
     const command = `${Object.entries({ ...runtimeEnv, ALAMBIC_STATE_DIR: stateDir }).map(([key, value]) => `${key}=${shq(value)}`).join(' ')} ${shq(node)} ${shq(path.join(engine, HARVEST_SCRIPT))}`
     items.push({ id: 'claude:harvest', harnesses: ['claude'], kind: 'harvest', type: 'entry', container: 'array', target: path.join(paths.claudeDir, 'settings.json'), entryPath: ['hooks', 'SessionEnd'], value: { hooks: [{ type: 'command', command, timeout: 10 }] }, base: {} })
   }
-  if (components.schedule) {
+  if (components.schedule && scheduler(context.env) === 'systemd') {
+    const schedule = selection.schedule || DEFAULT_SCHEDULE
+    const unit = systemdUnit(handle)
+    const common = { harnesses: ['systemd'], kind: 'schedule', type: 'file', mode: 0o644, unit: `${unit}.timer`, schedule }
+    items.push({ ...common, id: 'systemd:service', systemd: 'service', target: path.join(paths.systemdUser, `${unit}.service`), content: scheduleService(context, stateDir) })
+    items.push({ ...common, id: 'systemd:timer', systemd: 'timer', target: path.join(paths.systemdUser, `${unit}.timer`), content: scheduleTimer(context, schedule) })
+  } else if (components.schedule) {
     const schedule = selection.schedule || DEFAULT_SCHEDULE
     items.push({ id: 'launchd:schedule', harnesses: ['launchd'], kind: 'schedule', type: 'file', target: path.join(paths.launchAgents, `${launchdLabel(handle)}.plist`), content: schedulePlist(context, schedule, stateDir), mode: 0o644, launchd: launchdLabel(handle), schedule })
   }
@@ -516,6 +587,7 @@ function inspect(context, item, recorded) {
     return { preimage: found, state: classify(found, item, recorded) }
   }
   if (item.launchd && process.platform !== 'darwin' && !context.env.ALAMBIC_LAUNCHCTL) throw new Refusal('LaunchAgent schedules need macOS')
+  if (item.systemd && !managerReachable(context)) throw new Refusal('systemd user manager unreachable')
   const file = readTarget(item.target)
   if (item.type === 'file') {
     if (!file.exists) return { preimage: 'absent', state: 'absent', file }
@@ -546,6 +618,7 @@ function planItem(context, item, recorded) {
     action.preimage = found.preimage
     action.status = { absent: 'create', match: 'unchanged', owned: 'update', foreign: 'collision' }[found.state]
     if (found.state === 'foreign') action.reason = found.reason || (recorded ? 'changed since setup wrote it' : 'exists and is not owned by setup')
+    if (item.systemd === 'timer' && action.status === 'unchanged' && !timerLoaded(context, item.unit)) Object.assign(action, { status: 'update', reason: 'timer not loaded', matched: true })
     if (item.launchd && action.status === 'unchanged' && !launchctl(context, ['print', `${launchDomain()}/${item.launchd}`]).ok) Object.assign(action, { status: 'update', reason: 'LaunchAgent not loaded', matched: true })
   } catch (error) {
     if (!(error instanceof Refusal)) throw error
@@ -588,6 +661,7 @@ export function planSetup(context, selection) {
     if (features?.status === 0 && /^hooks\s+\S+\s+false\b/m.test(features.stdout)) warnings.push('codex hooks are disabled; enable with: codex features enable hooks')
     warnings.push('codex hook stays pending-trust until you approve it in codex /hooks')
   }
+  if (selection.components.schedule && scheduler(context.env) === 'systemd' && !lingerEnabled(context)) warnings.push(LINGER_WARNING)
   if (selection.components.harvest && !selection.harnesses.includes('claude')) warnings.push('the harvest hook is Claude-only; select the claude harness (Codex, Pi, Muse and Opencode sessions are picked up by nightly)')
   if (selection.components.mcp && selection.harnesses.includes('pi')) warnings.push('pi has no MCP support; pi gets the skill (and the hook when selected)')
   if (selection.components.mcp && selection.harnesses.includes('muse')) warnings.push('muse has no MCP support; muse gets the skill')
@@ -618,6 +692,8 @@ function applyAction(run, action) {
   if (action.type === 'file') {
     atomicWrite(file.real, action.content, action.mode)
     if (action.launchd) loadAgent(context, action, file)
+    else if (action.systemd === 'service') run.reload = true
+    else if (action.systemd === 'timer') loadTimer(run, action, file)
     return 'applied'
   }
   const json = found.json || structuredClone(action.base)
@@ -643,6 +719,7 @@ function applyAction(run, action) {
 function loadAgent(context, action, previous) {
   fs.mkdirSync(context.paths.logs, { recursive: true })
   launchctl(context, ['bootout', `${launchDomain()}/${action.launchd}`])
+  launchctl(context, ['enable', `${launchDomain()}/${action.launchd}`])
   const loaded = launchctl(context, ['bootstrap', launchDomain(), previous.real])
   if (loaded.ok) return
   if (!previous.exists) {
@@ -654,8 +731,31 @@ function loadAgent(context, action, previous) {
   throw new Refusal(`launchctl bootstrap failed (exit ${loaded.status}); ${restored.ok ? 'previous LaunchAgent restored' : 'previous plist restored but not loaded'}`)
 }
 
+function loadTimer(run, action, previous) {
+  const context = run.context
+  const failure = (step, status) => {
+    if (!previous.exists) {
+      systemctl(context, ['disable', '--now', action.unit])
+      fs.rmSync(previous.real, { force: true })
+    } else atomicWrite(previous.real, previous.bytes, previous.mode)
+    run.reload = true
+    systemctl(context, ['daemon-reload'])
+    if (previous.exists) systemctl(context, ['enable', '--now', action.unit])
+    return new Refusal(`systemctl ${step} failed (exit ${status}); ${previous.exists ? 'previous timer restored' : 'timer not installed'}`)
+  }
+  const reloaded = systemctl(context, ['daemon-reload'])
+  if (!reloaded.ok) throw failure('daemon-reload', reloaded.status)
+  run.reload = false
+  const enabled = systemctl(context, ['enable', '--now', action.unit])
+  if (!enabled.ok) throw failure('enable', enabled.status)
+  if (previous.exists) {
+    const restarted = systemctl(context, ['restart', action.unit])
+    if (!restarted.ok) throw failure('restart', restarted.status)
+  }
+}
+
 function newRun(context) {
-  return { context, manifest: context.manifest, stamp: new Date().toISOString().replace(/[:.]/g, '-'), backedUp: new Set(), backups: [] }
+  return { reload: false, context, manifest: context.manifest, stamp: new Date().toISOString().replace(/[:.]/g, '-'), backedUp: new Set(), backups: [] }
 }
 
 export function applySetup(context, plan) {
@@ -675,6 +775,11 @@ export function applySetup(context, plan) {
       }
       continue
     }
+    if (action.systemd === 'timer' && ['skipped', 'failed'].includes(plan.actions.find((other) => other.id === 'systemd:service')?.result)) {
+      action.result = 'skipped'
+      action.reason = 'the service unit was not written'
+      continue
+    }
     const known = run.manifest.items.some((item) => item.id === action.id)
     const preState = action.status === 'create' ? 'absent' : (action.status === 'unchanged' || action.matched) && !known ? 'preexisting' : 'existing-owned'
     const journaled = run.manifest.items.some((item) => item.id === action.id && item.fingerprint === action.fingerprint)
@@ -690,6 +795,7 @@ export function applySetup(context, plan) {
       action.reason = failureReason(error)
     }
   }
+  if (run.reload) systemctl(context, ['daemon-reload'])
   context.manifest = run.manifest
   return { ...plan, applied: true, backups: run.backups }
 }
@@ -716,6 +822,7 @@ function itemState(context, recorded) {
     if (found.state === 'match') {
       if (recorded.id === 'codex:hook' && !codexTrusted(context, recorded)) return { state: 'pending-trust', found }
       if (recorded.launchd && !launchctl(context, ['print', `${launchDomain()}/${recorded.launchd}`]).ok) return { state: 'not-loaded', found }
+      if (recorded.systemd === 'timer' && !timerLoaded(context, recorded.unit)) return { state: 'not-loaded', found }
       return { state: 'installed', found }
     }
     if (found.state === 'absent') return { state: 'missing', found }
@@ -740,7 +847,7 @@ export function setupStatus(context, selection = null) {
     harnesses: HARNESSES.filter((harness) => recorded.some((item) => item.harnesses.includes(harness))),
     recordedMcpOnly: true,
     components: Object.fromEntries(COMPONENTS.map((component) => [component, recorded.some((item) => item.kind === component)])),
-    schedule: recorded.find((item) => item.launchd)?.schedule,
+    schedule: recorded.find((item) => item.launchd || item.systemd)?.schedule,
   }
   for (const item of desiredItems(context, wanted)) {
     const known = items.find((entry) => entry.id === item.id)
@@ -753,8 +860,10 @@ export function setupStatus(context, selection = null) {
     if (action.status === 'collision' || action.status === 'refuse') items.push({ id: item.id, kind: item.kind, target: item.target, state: 'collision', reason: action.reason })
   }
   const manifestVault = context.manifest.vault
+  const warnings = recorded.some((item) => item.systemd === 'timer') && !lingerEnabled(context) ? [LINGER_WARNING] : []
   return {
     installed: context.manifest.items.length > 0,
+    ...(warnings.length ? { warnings } : {}),
     manifest: context.paths.manifest,
     ...(manifestVault && manifestVault !== context.vault ? { otherVault: manifestVault } : {}),
     items,
@@ -800,7 +909,7 @@ function doctorOne(build, handle = null) {
     const prefix = context.name ? `${context.handle}: ` : ''
     const warnings = status.items.filter((item) => item.state !== 'installed').map((item) => `${prefix}${item.id}: ${item.state}${item.reason ? ` (${item.reason})` : ''}`)
     if (status.otherVault) warnings.unshift(`${prefix}manifest points to another vault: ${status.otherVault}`)
-    return { warnings, items: status.items }
+    return { warnings: [...warnings, ...(status.warnings || []).map((warning) => `${prefix}${warning}`)], items: status.items }
   } catch (error) {
     return { warnings: [`${handle ? `${handle}: ` : ''}setup check failed: ${error.message}`], items: [] }
   }
@@ -831,11 +940,18 @@ export function doctorSetup(vault, env = process.env) {
 function removeAction(run, recorded) {
   const context = run.context
   const { state, found, reason } = itemState(context, recorded)
-  const unload = () => !recorded.launchd || launchctl(context, ['bootout', `${launchDomain()}/${recorded.launchd}`]).ok || !launchctl(context, ['print', `${launchDomain()}/${recorded.launchd}`]).ok
+  let note = null
+  const unload = () => {
+    if (recorded.systemd !== 'timer') return !recorded.launchd || launchctl(context, ['bootout', `${launchDomain()}/${recorded.launchd}`]).ok || !launchctl(context, ['print', `${launchDomain()}/${recorded.launchd}`]).ok
+    const stopped = systemctl(context, ['disable', '--now', recorded.unit]).ok || !systemctl(context, ['is-enabled', recorded.unit]).ok
+    if (stopped && !systemctl(context, ['clean', '--what=state', recorded.unit]).ok) note = 'timer stamp not cleaned'
+    return stopped
+  }
+  const unloadFailure = recorded.systemd ? 'systemctl disable failed' : 'launchctl bootout failed'
   if (state === 'missing') {
-    if (!unload()) return { result: 'kept', reason: 'launchctl bootout failed' }
+    if (!unload()) return { result: 'kept', reason: unloadFailure }
     dropItem(run, recorded.id)
-    return { result: 'already-absent' }
+    return { result: 'already-absent', ...(note ? { reason: note } : {}) }
   }
   if (state === 'drifted') return { result: 'kept', reason: reason || 'changed since setup wrote it' }
   if (recorded.preState === 'preexisting') {
@@ -847,8 +963,9 @@ function removeAction(run, recorded) {
     mcpAdapter(context, recorded.harnesses[0], recorded).remove()
   } else if (recorded.type === 'file') {
     if (readTarget(recorded.target).hash !== found.preimage) return { result: 'changed-during-setup' }
-    if (!unload()) return { result: 'kept', reason: 'launchctl bootout failed' }
+    if (!unload()) return { result: 'kept', reason: unloadFailure }
     fs.rmSync(found.file.real)
+    if (recorded.systemd) run.reload = true
     const dir = path.dirname(found.file.real)
     if (recorded.kind === 'skill' && path.basename(dir) === context.handle && !fs.readdirSync(dir).length) fs.rmdirSync(dir)
   } else {
@@ -873,7 +990,7 @@ function removeAction(run, recorded) {
     atomicWrite(current.real, `${JSON.stringify(json, null, indentOf(current.bytes))}\n`, current.mode)
   }
   dropItem(run, recorded.id)
-  return { result: 'removed' }
+  return { result: 'removed', ...(note ? { reason: note } : {}) }
 }
 
 export function uninstallSetup(context, { dryRun = false, onlyMcp = false, harnesses = null } = {}) {
@@ -882,10 +999,19 @@ export function uninstallSetup(context, { dryRun = false, onlyMcp = false, harne
   for (const recorded of [...context.manifest.items].reverse()) {
     if (onlyMcp && (recorded.kind !== 'mcp' || (harnesses && !recorded.harnesses.some((harness) => harnesses.includes(harness))))) continue
     const base = { id: recorded.id, kind: recorded.kind, target: recorded.target, ...(recorded.entryPath ? { entryPath: recorded.entryPath } : {}) }
+    const timer = recorded.systemd === 'service' ? results.find((entry) => entry.id === 'systemd:timer') : null
+    if (timer && recorded.preState !== 'preexisting' && ['would-leave', 'left'].includes(timer.result)) {
+      results.push({ ...base, result: 'kept', reason: 'timer was adopted' })
+      continue
+    }
     if (dryRun) {
       const { state } = itemState(context, recorded)
       const leave = recorded.preState === 'preexisting' && state !== 'missing' && state !== 'drifted'
       results.push({ ...base, result: leave ? 'would-leave' : { installed: 'would-remove', 'pending-trust': 'would-remove', 'not-loaded': 'would-remove', missing: 'already-absent', drifted: 'kept' }[state] })
+      continue
+    }
+    if (recorded.systemd === 'service' && results.some((entry) => entry.id === 'systemd:timer' && ['kept', 'failed', 'changed-during-setup'].includes(entry.result))) {
+      results.push({ ...base, result: 'kept', reason: 'the timer is still installed' })
       continue
     }
     try {
@@ -894,6 +1020,7 @@ export function uninstallSetup(context, { dryRun = false, onlyMcp = false, harne
       results.push({ ...base, result: 'failed', reason: failureReason(error) })
     }
   }
+  if (run.reload) systemctl(context, ['daemon-reload'])
   context.manifest = run.manifest
   return { dryRun, items: results, backups: run.backups }
 }
@@ -915,7 +1042,7 @@ function pickerRows(detection, options, handle) {
     { id: 'shim', group: 'Components', label: 'CLI shim', hint: `~/.local/bin/${handle}`, checked: options.components.shim },
     ...(options.name ? [] : [{ id: 'hook', group: 'Components', label: 'per-prompt context', hint: 'opt-in: inject matching vault notes on every prompt', checked: options.components.hook }]),
     { id: 'harvest', group: 'Components', label: 'session harvest hook', hint: 'opt-in: Claude SessionEnd queues the ended transcript', checked: options.components.harvest },
-    ...(process.platform === 'darwin' ? [{ id: 'schedule', group: 'Components', label: 'nightly LaunchAgent', hint: `opt-in: nightly --push daily at ${options.schedule}`, checked: options.components.schedule }] : []),
+    ...(process.platform === 'darwin' || process.platform === 'linux' ? [{ id: 'schedule', group: 'Components', label: process.platform === 'darwin' ? 'nightly LaunchAgent' : 'nightly systemd timer', hint: `opt-in: nightly --push daily at ${options.schedule}`, checked: options.components.schedule }] : []),
   ]
 }
 
@@ -947,6 +1074,7 @@ export async function runSetup({ vault, args, env = process.env, stdin = process
       const lines = [`${context.handle} setup status: ${status.installed ? 'installed' : 'not installed'}`, `manifest: ${status.manifest}`]
       if (status.otherVault) lines.push(`warning: manifest points to another vault: ${status.otherVault}`)
       for (const item of status.items) lines.push(`  ${item.state.padEnd(13)} ${item.id.padEnd(14)} ${where(item)}`)
+      for (const warning of status.warnings || []) lines.push(`warning: ${warning}`)
       print(lines.join('\n'))
     }
     return status.items.some((item) => item.state !== 'installed') || status.otherVault ? 1 : 0
