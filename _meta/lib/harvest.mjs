@@ -217,22 +217,37 @@ export function opencodeDbPaths(env = process.env) {
 export function listOpencodeSessions(env = process.env) {
   const sessions = []
   for (const db of opencodeDbPaths(env)) {
-    let rows
-    try { rows = sqliteRows(db, 'SELECT id, directory, time_created, time_updated FROM session ORDER BY time_updated;', env) } catch { continue }
-    for (const [id, directory, created, updated] of rows) {
-      if (!id) continue
-      sessions.push({ db, id, cwd: directory || null, time_created: Number(created) || 0, time_updated: Number(updated) || 0 })
+    const seen = new Set()
+    const start = sessions.length
+    for (const table of ['session_v2', 'session']) {
+      let rows
+      try { rows = sqliteRows(db, `SELECT id, directory, time_created, time_updated FROM ${table} ORDER BY time_updated;`, env) } catch (error) {
+        if (missingTable(error)) continue
+        seen.clear()
+        sessions.length = start
+        break
+      }
+      for (const [id, directory, created, updated] of rows) {
+        if (!id || seen.has(id)) continue
+        seen.add(id)
+        sessions.push({ db, id, cwd: directory || null, time_created: Number(created) || 0, time_updated: Number(updated) || 0 })
+      }
     }
   }
   return sessions.sort((a, b) => a.time_updated - b.time_updated)
 }
 
-export function readOpencodeSession(dbPath, sessionId, env = process.env) {
-  let sessionRows
-  try { sessionRows = sqliteRows(dbPath, `SELECT directory FROM session WHERE id = '${String(sessionId).replace(/'/g, "''")}';`, env) } catch { throw new Error('opencode session not found') }
-  const cwd = sessionRows[0]?.[0] || null
-  const dirs = new Set(cwd ? [cwd] : [])
-  const rows = sqliteRows(dbPath, `SELECT m.id, m.data, p.data FROM message m LEFT JOIN part p ON p.message_id = m.id AND json_extract(p.data, '$.type') = 'text' WHERE m.session_id = '${String(sessionId).replace(/'/g, "''")}' ORDER BY m.time_created, m.id, p.time_created, p.id;`, env)
+function missingTable(error) { return /no such table/i.test(String(error?.message || error)) }
+
+function opencodeSessionRow(dbPath, table, quoted, env) {
+  try { return sqliteRows(dbPath, `SELECT id, directory FROM ${table} WHERE id = '${quoted}';`, env)[0] || null } catch (error) {
+    if (missingTable(error)) return null
+    throw error
+  }
+}
+
+function opencodeMessagesV1(dbPath, quoted, dirs, env) {
+  const rows = sqliteRows(dbPath, `SELECT m.id, m.data, p.data FROM message m LEFT JOIN part p ON p.message_id = m.id AND json_extract(p.data, '$.type') = 'text' WHERE m.session_id = '${quoted}' ORDER BY m.time_created, m.id, p.time_created, p.id;`, env)
   const byMessage = new Map()
   for (const [mid, mdata, pdata] of rows) {
     if (!mid) continue
@@ -250,6 +265,44 @@ export function readOpencodeSession(dbPath, sessionId, env = process.env) {
     try { part = JSON.parse(pdata) } catch { continue }
     if (part?.type === 'text' && typeof part.text === 'string' && part.text.trim()) byMessage.get(mid).texts.push(part.text)
   }
+  return byMessage
+}
+
+function opencodeMessagesV2(dbPath, quoted, dirs, env) {
+  const paths = sqliteRows(dbPath, `SELECT json_extract(data, '$.path.cwd'), json_extract(data, '$.path.root') FROM session_message WHERE session_id = '${quoted}' UNION ALL SELECT json_extract(data, '$.path.cwd'), json_extract(data, '$.path.root') FROM session_part WHERE session_id = '${quoted}';`, env)
+  for (const row of paths) for (const value of row) if (value) dirs.add(value)
+  const rows = sqliteRows(dbPath, `SELECT m.id, m.type, m.data, p.data FROM session_message m LEFT JOIN session_part p ON p.message_id = m.id AND p.type = 'text' WHERE m.session_id = '${quoted}' ORDER BY m.seq, m.id, p.ordinal;`, env)
+  const byMessage = new Map()
+  for (const [mid, role, mdata, pdata] of rows) {
+    if (!mid) continue
+    if (!byMessage.has(mid)) {
+      const texts = []
+      if (role === 'user') {
+        try {
+          const text = JSON.parse(mdata || '{}').text
+          if (typeof text === 'string' && text.trim()) texts.push(text)
+        } catch { texts.length = 0 }
+      }
+      byMessage.set(mid, { role, texts })
+    }
+    if (!pdata) continue
+    let part
+    try { part = JSON.parse(pdata) } catch { continue }
+    if (part?.type === 'text' && typeof part.text === 'string' && part.text.trim()) byMessage.get(mid).texts.push(part.text)
+  }
+  return byMessage
+}
+
+export function readOpencodeSession(dbPath, sessionId, env = process.env) {
+  const quoted = String(sessionId).replace(/'/g, "''")
+  const v2 = opencodeSessionRow(dbPath, 'session_v2', quoted, env)
+  const v1 = opencodeSessionRow(dbPath, 'session', quoted, env)
+  const sessionRow = v2 || v1
+  if (!sessionRow) throw new Error('opencode session not found')
+  const cwd = sessionRow[1] || null
+  const dirs = new Set(cwd ? [cwd] : [])
+  let byMessage = v2 ? opencodeMessagesV2(dbPath, quoted, dirs, env) : opencodeMessagesV1(dbPath, quoted, dirs, env)
+  if (v2 && v1 && ![...byMessage.values()].some((entry) => entry.texts.length)) byMessage = opencodeMessagesV1(dbPath, quoted, dirs, env)
   const messages = []
   const push = (role, parts) => {
     const text = cleanText(parts.join('\n'))
