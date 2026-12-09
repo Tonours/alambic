@@ -181,11 +181,11 @@ deleted; nothing else is touched.
 
 `_meta/engine.lock.json` records the source, its commit and, per file, a
 sha256 and a mode. The source is the checkout's `remote.origin.url` with
-credentials and a trailing `.git` removed, or its real path when it has no
-remote:
+credentials and a trailing `.git` removed. A checkout with no remote records no
+`source`, so the lock never holds a local path. `source` is optional:
 
 ```json
-{ "version": 1, "source": "https://host.example/org/alambic", "commit": "<sha>",
+{ "version": 1, "source"?: "https://host.example/org/alambic", "commit": "<sha>",
   "files": { "_meta/alambic.mjs": { "sha256": "<hex>", "mode": "0644" } } }
 ```
 

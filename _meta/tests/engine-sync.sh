@@ -65,7 +65,8 @@ cmp -s "$SRC/_meta/a.txt" "$VAULT/_meta/a.txt" || fail "a.txt not copied"
 [ "$(cat "$VAULT/_meta/enrich-ledger.json")" = "vault ledger" ] || fail "enrich ledger touched"
 [ "$(cat "$VAULT/kb/note.md")" = "my note" ] && [ "$(cat "$VAULT/README.md")" = "local readme" ] || fail "files outside the set touched"
 [ "$(lock_field 'l.commit')" = "$(git -C "$SRC" rev-parse HEAD)" ] || fail "lock commit wrong"
-[ "$(lock_field 'l.source')" = "$(cd "$SRC" && pwd -P)" ] || fail "lock source wrong"
+[ "$(lock_field '"source" in l')" = false ] || fail "lock records a source for a remote-less checkout: $(lock_field 'l.source')"
+if grep -qF -e "$TEMP" -e "$(cd "$SRC" && pwd -P)" "$VAULT/_meta/engine.lock.json"; then fail "lock leaks a local path"; fi
 [ "$(lock_field 'l.files["_meta/sub/b.sh"].mode')" = 0755 ] || fail "lock mode wrong"
 [ "$(lock_field 'l.files["_meta/a.txt"].sha256.length')" = 64 ] || fail "lock sha wrong"
 [ "$(lock_field 'Object.keys(l.files).filter((f) => /evals|enrich-ledger|engine.lock/.test(f)).length')" = 0 ] || fail "vault data listed in lock"
@@ -183,6 +184,16 @@ other="$TEMP/other/copy"
 git clone -q "$SRC" "$other"
 expect_status 0 "a different local path alone does not refuse" sync --from "$other"
 
+node -e '
+const file = process.argv[1]
+const lock = JSON.parse(fs.readFileSync(file))
+lock.source = process.argv[2]
+fs.writeFileSync(file, JSON.stringify(lock))
+' "$VAULT/_meta/engine.lock.json" "$(cd "$SRC" && pwd -P)"
+expect_status 0 "check reads an old lock carrying a local path" sync --check
+expect_status 0 "old lock carrying a local path still syncs" sync --from "$SRC"
+[ "$(lock_field '"source" in l')" = false ] || fail "resync kept a local path: $(lock_field 'l.source')"
+
 git -C "$SRC" remote add origin 'https://user:s3cr3t-token@example.invalid/org/x.git'
 expect_status 0 "path lock then URL source proceeds" sync --from "$SRC"
 [ "$(lock_field 'l.source')" = "https://example.invalid/org/x" ] || fail "lock source should be the normalized origin URL: $(lock_field 'l.source')"
@@ -270,6 +281,22 @@ expect_status 0 "forced sync keeps a locked file whose bytes differ" sync --from
 expect_err "forced sync keeps a locked file whose bytes differ" "kept _meta/stray.txt"
 [ "$(cat "$VAULT/_meta/stray.txt")" = one ] || fail "file with differing bytes was deleted"
 [ "$(lock_field '"_meta/stray.txt" in l.files')" = false ] || fail "kept file still in lock"
+
+printf '%s\n' "$(node -e 'const l=JSON.parse(fs.readFileSync(process.argv[1]));l.source=null;process.stdout.write(JSON.stringify(l))' "$VAULT/_meta/engine.lock.json")" >"$TEMP/null-lock.json"
+cp "$VAULT/_meta/engine.lock.json" "$TEMP/good-lock.json"
+cp "$TEMP/null-lock.json" "$VAULT/_meta/engine.lock.json"
+expect_status 1 "lock with a null source" sync --check
+expect_err "lock with a null source" "unexpected shape"
+cp "$TEMP/good-lock.json" "$VAULT/_meta/engine.lock.json"
+
+noremote="$TEMP/other/noremote"
+git clone -q "$SRC" "$noremote"
+git -C "$noremote" remote remove origin
+[ "$(lock_field 'l.source')" = "https://example.invalid/org/x" ] || fail "setup: lock should hold a URL"
+expect_status 0 "URL lock then a remote-less source" sync --from "$noremote"
+[ "$(lock_field '"source" in l')" = false ] || fail "remote-less sync should drop the URL: $(lock_field 'l.source')"
+expect_status 0 "sourceless lock then a URL source" sync --from "$SRC"
+[ "$(lock_field 'l.source')" = "https://example.invalid/org/x" ] || fail "URL source not recorded after a sourceless lock: $(lock_field 'l.source')"
 
 printf 'Foo\n' >"$SRC/_meta/lib/Foo.mjs"
 commit_source six
