@@ -299,12 +299,53 @@ export function listStagedMarkdown(root, options = {}) {
 
 const INBOX_STALE_DAYS = 14
 
-export function inboxHygiene(root, { now = Date.now() } = {}) {
+/**
+ * Reads the single `created: YYYY-MM-DD` line of the leading frontmatter block.
+ * Returns a UTC-midnight Date, or null when the block, the line or the calendar day is missing or invalid.
+ */
+export function createdDate(text) {
+  const lines = String(text).split(/\r?\n/)
+  if (lines[0] !== '---') return null
+  const close = lines.indexOf('---', 1)
+  if (close < 0) return null
+  const entries = lines.slice(1, close).filter((line) => /^created:/.test(line))
+  if (entries.length !== 1) return null
+  const match = /^created:\s*(["']?)(\d{4})-(\d{2})-(\d{2})\1\s*$/.exec(entries[0])
+  if (!match) return null
+  const [year, month, dayOfMonth] = match.slice(2).map(Number)
+  const date = new Date(Date.UTC(year, month - 1, dayOfMonth))
+  const real = date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === dayOfMonth
+  return real ? date : null
+}
+
+const CREATED_READ_BYTES = 64 * 1024
+
+function readHead(file) {
+  const fd = fs.openSync(file, 'r')
+  try {
+    const buffer = Buffer.alloc(CREATED_READ_BYTES)
+    return buffer.toString('utf8', 0, fs.readSync(fd, buffer, 0, CREATED_READ_BYTES, 0))
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+function stagedNoteAgeDays(file, now) {
   const day = 24 * 60 * 60 * 1000
+  let created = null
+  try {
+    created = createdDate(readHead(file))
+  } catch {
+    created = null
+  }
+  return Math.max(0, Math.floor((now - (created ? created.getTime() : fs.statSync(file).mtimeMs)) / day))
+}
+
+export function inboxHygiene(root, { now = Date.now() } = {}) {
   try {
     const ages = listStagedMarkdown(root)
       .filter((file) => !path.relative(root, file).split(path.sep).includes('processed'))
-      .map((file) => Math.floor((now - fs.statSync(file).mtimeMs) / day))
+      .map((file) => stagedNoteAgeDays(file, now))
     const older = ages.filter((age) => age > INBOX_STALE_DAYS).length
     return {
       count: ages.length,
