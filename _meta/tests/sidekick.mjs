@@ -13,10 +13,11 @@ import {
   judgeStaleSuccessor,
   judgeStructuralLink,
   writeInboxReceipt,
+  oneLine,
 } from '../lib/promotion-judge.mjs'
 import { alambicStateDir } from '../lib/state-dir.mjs'
 import { buildOracleReadyDraft } from '../lib/attention/compile.mjs'
-import { dedupeCanChange, isNoop, runSidekick, semanticDedupe } from '../lib/sidekick.mjs'
+import { dedupeCanChange, hooks, isNoop, runSidekick, semanticDedupe } from '../lib/sidekick.mjs'
 
 function assert(condition, message) {
   if (!condition) {
@@ -643,6 +644,214 @@ ${text}
     if (priorState === undefined) delete process.env.ALAMBIC_STATE_DIR
     else process.env.ALAMBIC_STATE_DIR = priorState
     fs.rmSync(laneRoot, { recursive: true, force: true })
+  }
+}
+
+{
+  const { freeformDailyBudget } = await import('../lib/promotion-judge.mjs')
+  const priorState = process.env.ALAMBIC_STATE_DIR
+  const priorBudget = process.env.ALAMBIC_FREEFORM_BUDGET_FILE
+  const undoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'alambic-sidekick-undo-'))
+  const undoVault = path.join(undoRoot, 'vault')
+  process.env.ALAMBIC_STATE_DIR = path.join(undoRoot, 'state')
+  delete process.env.ALAMBIC_FREEFORM_BUDGET_FILE
+  const inbox = path.join(undoVault, 'docs/inbox/ai')
+  const draft = (title, summary, link, words) => `---
+type: finding
+status: draft
+summary: "${summary}"
+sources:
+  - "https://docs.example.org/${title.toLowerCase().replace(/\W+/g, '-')}"
+created: 2026-10-07
+updated: 2026-10-07
+tags:
+  - automation
+---
+
+# ${title}
+
+${`${words} `.repeat(30)}
+
+## Related
+
+- [[${link}]]
+`
+  const anchor = `---
+type: finding
+status: verified
+summary: "Anchor note about glacier moraine sediment dating methods and field sampling"
+sources:
+  - "https://docs.example.org/anchor"
+created: 2026-10-07
+updated: 2026-10-07
+tags:
+  - geology
+---
+
+# Anchor note
+
+${'Glacier moraine sediment dating relies on cosmogenic nuclides and careful field sampling. '.repeat(4)}
+
+## Related
+
+`
+  const run = () => runSidekick(undoVault, { dryRun: false, applyStructural: true, applyFreeform: true, maxActions: 12, maxFreeform: 3, seedProposals: false, writePulse: false })
+  try {
+    fs.mkdirSync(path.join(undoVault, 'kb'), { recursive: true })
+    fs.mkdirSync(path.join(undoVault, 'ref'), { recursive: true })
+    fs.mkdirSync(inbox, { recursive: true })
+    fs.mkdirSync(path.join(undoVault, '_meta'), { recursive: true })
+    fs.copyFileSync(path.join(ROOT, '_meta/note.schema.json'), path.join(undoVault, '_meta/note.schema.json'))
+    fs.copyFileSync(path.join(ROOT, 'ref/knowledge-health.base'), path.join(undoVault, 'ref/knowledge-health.base'))
+    for (const file of ['CLAUDE.md', 'AGENTS.md', 'README.md']) fs.writeFileSync(path.join(undoVault, file), '# t\n')
+    fs.writeFileSync(path.join(undoVault, 'package.json'), '{}\n')
+    fs.writeFileSync(path.join(undoVault, 'kb/anchor-note.md'), anchor)
+    const indexText = `---
+type: reference
+status: verified
+summary: "Index for the sidekick undo fixture"
+created: 2026-10-07
+updated: 2026-10-07
+tags:
+  - index
+---
+
+# Index
+
+## Active durable notes
+
+- [[anchor-note]]
+`
+    fs.writeFileSync(path.join(undoVault, 'kb/_index.md'), indexText)
+    const badFile = path.join(inbox, 'a-bad-draft.md')
+    const goodFile = path.join(inbox, 'z-good-draft.md')
+    const badText = draft('Basalt column cooling', 'Basalt column cooling joints form hexagonal prisms during slow contraction', 'vanished-note', 'Hexagonal basalt columns record cooling front contraction and joint spacing.')
+    const goodText = draft('Tidal resonance harbour', 'Harbour seiche resonance amplifies tidal oscillation inside narrow basins', 'anchor-note', 'Harbour basins resonate with tidal forcing when basin length matches wave period.')
+    fs.writeFileSync(badFile, badText)
+    fs.writeFileSync(goodFile, goodText)
+    const snapshotDir = (dir) => Object.fromEntries(fs.readdirSync(dir, { recursive: true }).filter((name) => fs.statSync(path.join(dir, name)).isFile()).sort().map((name) => [name, fs.readFileSync(path.join(dir, name), 'utf8')]))
+
+    const first = await run()
+    const rolled = first.actions.filter((item) => item.rolled_back)
+    assert(first.ok === true, `undo run 1 must end ok after the rollback: ${JSON.stringify(first.validation)}`)
+    assert(rolled.length === 1 && rolled[0].type === 'freeform_promote' && rolled[0].applied === false && /vanished-note/.test(rolled[0].error), `run 1 must report one rolled back promotion with the error: ${JSON.stringify(rolled.map((a) => a.error))}`)
+    assert(!fs.existsSync(path.join(undoVault, 'kb/basalt-column-cooling.md')), 'rolled back promotion must not leave its kb note')
+    assert(fs.readFileSync(path.join(undoVault, 'kb/_index.md'), 'utf8').includes('[[tidal-resonance-harbour]]') && !fs.readFileSync(path.join(undoVault, 'kb/_index.md'), 'utf8').includes('basalt'), 'index keeps only the good entry')
+    assert(fs.existsSync(badFile) && fs.readFileSync(badFile, 'utf8') === badText, 'rolled back draft must be restored byte for byte')
+    assert(!fs.existsSync(path.join(inbox, 'processed')) || !fs.readdirSync(path.join(inbox, 'processed')).some((name) => name.includes('basalt') || name.includes('bad')), 'no archived copy of the bad draft remains')
+    assert(fs.existsSync(path.join(undoVault, 'kb/tidal-resonance-harbour.md')) && !fs.existsSync(goodFile), 'good draft is promoted and archived')
+    assert(first.counts.freeform_applied === 1 && first.counts.rolled_back === 1 && freeformDailyBudget().count === 1, `budget charges only the kept promotion: ${JSON.stringify(first.counts)} ${freeformDailyBudget().count}`)
+    assert(first.next.some((line) => line.includes('a-bad-draft.md') && line.includes('vanished-note')), `next must name the draft and the error: ${JSON.stringify(first.next)}`)
+    assert(first.freeform.promoted === 1 && first.freeform.kept_by_reason.rolled_back === 1 && first.freeform.expired === 0, `a rolled back promotion is kept with reason rolled_back, not promoted: ${JSON.stringify(first.freeform)}`)
+    const keptTree = snapshotDir(path.join(undoVault, 'kb'))
+
+    const second = await run()
+    assert(second.ok === true, 'undo run 2 ok')
+    assert(!second.actions.some((item) => item.judgment?.path === 'docs/inbox/ai/a-bad-draft.md'), 'unchanged bad draft must not be applied again')
+    assert(second.review_required.some((item) => item.path === 'docs/inbox/ai/a-bad-draft.md'), 'unchanged bad draft is surfaced for review')
+    assert(second.freeform.kept_by_reason.rolled_back === 1 && second.freeform.promoted === 0, 'a guarded draft is kept with reason rolled_back')
+    assert(freeformDailyBudget().count === 1, 'skipped draft spends no budget')
+    assert(JSON.stringify(snapshotDir(path.join(undoVault, 'kb'))) === JSON.stringify(keptTree), 'run 2 leaves kb untouched')
+
+    fs.writeFileSync(badFile, badText.replace('[[vanished-note]]', '[[anchor-note]]'))
+    const third = await run()
+    assert(third.ok === true && fs.existsSync(path.join(undoVault, 'kb/basalt-column-cooling.md')), `edited draft is promoted: ${JSON.stringify(third.counts)} ${JSON.stringify(third.review_required)}`)
+    assert(freeformDailyBudget().count === 2, 'kept promotion spends budget')
+
+    const treeBefore = { kb: snapshotDir(path.join(undoVault, 'kb')), inbox: snapshotDir(path.join(undoVault, 'docs/inbox')) }
+    const updateDraft = path.join(inbox, 'm-update-draft.md')
+    fs.writeFileSync(updateDraft, `---
+type: finding
+status: draft
+summary: "Anchor note about glacier moraine sediment dating methods and field sampling"
+sources:
+  - "https://docs.example.org/anchor"
+created: 2026-10-07
+updated: 2026-10-07
+tags:
+  - geology
+---
+
+# Moraine dating update
+
+${'Moraine boulders accumulate cosmogenic nuclides so exposure ages follow from sampling. '.repeat(4)}
+
+## Related
+
+- [[vanished-note]]
+`)
+    treeBefore.inbox = snapshotDir(path.join(undoVault, 'docs/inbox'))
+    const fourth = await run()
+    const edited = fourth.actions.filter((item) => item.judgment?.path === 'docs/inbox/ai/m-update-draft.md')
+    assert(edited.length === 1 && edited[0].judgment.mode === 'update' && edited[0].rolled_back === true, `update promotion that breaks validation is rolled back: ${JSON.stringify(edited.map((a) => [a.judgment.mode, a.applied, a.rolled_back, a.error]))}`)
+    assert(JSON.stringify(snapshotDir(path.join(undoVault, 'kb'))) === JSON.stringify(treeBefore.kb), 'rolled back update restores the edited note and the index')
+    assert(JSON.stringify(snapshotDir(path.join(undoVault, 'docs/inbox'))) === JSON.stringify(treeBefore.inbox), 'rolled back update restores the inbox')
+    assert(fourth.ok === true, 'undo run 4 ok')
+    const recordFile = path.join(process.env.ALAMBIC_STATE_DIR, 'sidekick', 'rolled-back.json')
+    assert(fs.existsSync(recordFile) && JSON.parse(fs.readFileSync(recordFile, 'utf8'))['docs/inbox/ai/m-update-draft.md']?.sha256, 'a restored vault records the draft')
+    assert(!/[\n\u0000-\u001f]/.test(edited[0].error) && edited[0].error.length <= 200, 'rollback error is one capped line')
+    const dirty = oneLine(`bad\n\u0007line\u0001${'x'.repeat(400)}`)
+    assert(!/[\u0000-\u001f\u007f-\u009f]/.test(dirty) && dirty.length === 200 && dirty.startsWith('bad line x'), 'oneLine strips control characters and caps the text')
+
+    for (const malformed of ['null', '[1,2]', '"text"']) {
+      fs.writeFileSync(recordFile, malformed)
+      const mal = await run()
+      assert(mal.ok === true && mal.actions.some((item) => item.judgment?.path === 'docs/inbox/ai/m-update-draft.md' && item.rolled_back), `malformed record ${malformed} reads as empty without aborting the run`)
+    }
+
+    const throwBase = 'y-throw-draft'
+    fs.writeFileSync(path.join(inbox, `${throwBase}.md`), draft('Quartz vein deposition', 'Quartz vein deposition proceeds from silica rich hydrothermal fluid cooling slowly', 'anchor-note', 'Hydrothermal silica precipitates along fracture walls as the fluid cools.'))
+    fs.mkdirSync(path.join(inbox, 'processed'), { recursive: true })
+    for (let attempt = 0; attempt < 20; attempt += 1) fs.writeFileSync(path.join(inbox, 'processed', `created-${throwBase}${attempt ? `-${attempt}` : ''}.md`), 'taken\n')
+    const kbBeforeThrow = snapshotDir(path.join(undoVault, 'kb'))
+    const thrown = await run()
+    const thrownAction = thrown.actions.find((item) => item.judgment?.path === `docs/inbox/ai/${throwBase}.md`)
+    assert(thrown.ok === true && thrownAction?.rolled_back === true && /no free archive name/.test(thrownAction.error), `an apply that throws after writing is undone: ${JSON.stringify(thrownAction?.error)}`)
+    assert(JSON.stringify(snapshotDir(path.join(undoVault, 'kb'))) === JSON.stringify(kbBeforeThrow), 'throwing apply leaves no kb note and no index entry')
+    assert(fs.existsSync(path.join(inbox, `${throwBase}.md`)), 'throwing apply keeps the draft')
+    const thrownRecord = JSON.parse(fs.readFileSync(recordFile, 'utf8'))[`docs/inbox/ai/${throwBase}.md`]
+    assert(thrownRecord && /no free archive name/.test(thrownRecord.error), 'throwing apply is recorded in the retry guard')
+
+    const guarded = await run()
+    assert(!guarded.actions.some((item) => item.judgment?.path === `docs/inbox/ai/${throwBase}.md`), 'recorded draft is skipped inside the window')
+    const record = JSON.parse(fs.readFileSync(recordFile, 'utf8'))
+    record[`docs/inbox/ai/${throwBase}.md`].at = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString()
+    fs.writeFileSync(recordFile, JSON.stringify(record))
+    const expired = await run()
+    const retried = expired.actions.find((item) => item.judgment?.path === `docs/inbox/ai/${throwBase}.md`)
+    assert(retried?.rolled_back === true, 'a record older than 7 days is retried')
+    assert(Date.now() - Date.parse(JSON.parse(fs.readFileSync(recordFile, 'utf8'))[`docs/inbox/ai/${throwBase}.md`].at) < 60_000, 'the retry refreshes the record')
+    fs.rmSync(path.join(inbox, `${throwBase}.md`))
+    fs.writeFileSync(path.join(inbox, 'r-prune-draft.md'), draft('Fumarole sulphur crusts', 'Fumarole sulphur crusts precipitate around vents where volcanic gas cools', 'vanished-note', 'Sulphur crusts form where hot volcanic gas condenses on cold rock.'))
+    await run()
+    assert(!(`docs/inbox/ai/${throwBase}.md` in JSON.parse(fs.readFileSync(recordFile, 'utf8'))), 'records of vanished drafts are pruned on write')
+
+    const blameDraft = path.join(inbox, 'v-blame-draft.md')
+    fs.writeFileSync(blameDraft, draft('Dune slip face avalanching', 'Dune slip face avalanching follows grain flow once the angle of repose is exceeded', 'vanished-note', 'Sand avalanches down the slip face when the angle of repose is exceeded.'))
+    const stray = path.join(undoVault, 'kb/stray-red.md')
+    hooks.afterApply = () => { if (!fs.existsSync(stray)) fs.writeFileSync(stray, 'no frontmatter\n') }
+    let blamed
+    try { blamed = await run() } finally { hooks.afterApply = null }
+    const blamedAction = blamed.actions.find((item) => item.judgment?.path === 'docs/inbox/ai/v-blame-draft.md')
+    assert(blamed.ok === false && blamedAction?.rolled_back === true && blamedAction.restored_health.ok === false, 'a vault still red after the undo ends the run red')
+    assert(!('docs/inbox/ai/v-blame-draft.md' in JSON.parse(fs.readFileSync(recordFile, 'utf8'))), 'a draft is not blamed while the restored vault is still red')
+    fs.rmSync(stray)
+    fs.rmSync(blameDraft)
+
+    const conflictDraft = path.join(inbox, 'x-conflict-draft.md')
+    fs.writeFileSync(conflictDraft, draft('Peat bog carbon accumulation', 'Peat bog carbon accumulation rates depend on water table depth and temperature', 'vanished-note', 'Peat accumulates carbon where waterlogged conditions slow decay.'))
+    const conflictNote = path.join(undoVault, 'kb/peat-bog-carbon-accumulation.md')
+    hooks.afterApply = () => { if (fs.existsSync(conflictNote)) fs.appendFileSync(conflictNote, '\nconcurrent edit\n') }
+    let conflict
+    try { conflict = await run() } finally { hooks.afterApply = null }
+    assert(conflict.ok === false && conflict.aborted === 'restore-failed' && /restore conflict: kb\/peat-bog-carbon-accumulation\.md/.test(conflict.restore_failure), `a restore conflict fails the run: ${JSON.stringify(conflict.restore_failure)}`)
+    assert(fs.existsSync(conflictNote) && fs.readFileSync(conflictNote, 'utf8').endsWith('concurrent edit\n'), 'the concurrent edit is kept')
+    assert(conflict.next.some((line) => line.includes('Undo failed')), 'next names the failed undo')
+  } finally {
+    if (priorState === undefined) delete process.env.ALAMBIC_STATE_DIR
+    else process.env.ALAMBIC_STATE_DIR = priorState
+    if (priorBudget !== undefined) process.env.ALAMBIC_FREEFORM_BUDGET_FILE = priorBudget
+    fs.rmSync(undoRoot, { recursive: true, force: true })
   }
 }
 
