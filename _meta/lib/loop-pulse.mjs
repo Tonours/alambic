@@ -221,11 +221,16 @@ export function sumFeedback(counts) {
   return ['hit', 'miss', 'stale', 'wrong'].map((key) => Number(counts[key])).filter(Number.isFinite).reduce((total, value) => total + value, 0)
 }
 
-function recordEvalFeedback(evalReport) {
+/** Stamps `since` on a new or empty count file only. A file that already holds counts without it keeps it unknown. */
+export function stampSince(counts) {
+  if (!counts.since && sumFeedback(counts) === 0) counts.since = new Date().toISOString().slice(0, 10)
+}
+
+export function recordEvalFeedback(evalReport) {
   const file = path.join(stateDir(), 'feedback', 'eval-counts.json')
   ensureDir(path.dirname(file))
   const counts = readFeedbackCounts(file)
-  if (!counts.since) counts.since = new Date().toISOString().slice(0, 10)
+  stampSince(counts)
   // One aggregate signal per pulse category outcome — no query text.
   if (evalReport.ok) counts.hit = (counts.hit || 0) + 1
   else counts.miss = (counts.miss || 0) + 1
