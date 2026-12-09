@@ -932,7 +932,7 @@ try {
   assert.equal(hostFree.leak_patterns, 'none', 'a run without host patterns says so')
   assert.equal(cloneNightly({ ALAMBIC_LEAK_REQUIRED: 'true' }).reason, 'red gates: leak-scan', 'a required pattern set still fails when none is configured')
   assert.equal(hostFree.steps.find((item) => item.name === 'leak-scan').ok, true, 'a pattern file in the clone is never read')
-  git(['rm', '--cached', '-q', '.leak-allow'])
+  git(['rm', '--cached', '-q', '--ignore-unmatch', '.leak-allow'])
   fs.writeFileSync(path.join(vault, '.leak-patterns'), `${marker}\n`)
   fs.writeFileSync(path.join(vault, '.leak-allow'), '')
   assert.equal(cloneNightly().reason, 'red gates: leak-scan', 'an empty host exception file grants nothing')
