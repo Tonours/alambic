@@ -519,7 +519,7 @@ export function desiredItems(context, selection) {
   const items = []
   const server = path.join(engine, '_meta/mcp/server.mjs')
   const stateDir = name || !path.isAbsolute(context.env.ALAMBIC_STATE_DIR || '') ? path.join(paths.xdgState, handle) : path.resolve(context.env.ALAMBIC_STATE_DIR)
-  const runtimeEnv = { ALAMBIC_ROOT: vault, ...(name ? { ALAMBIC_STATE_DIR: stateDir } : {}) }
+  const runtimeEnv = { ALAMBIC_ROOT: vault, ALAMBIC_STATE_DIR: stateDir }
   const envPrefix = name ? `${Object.entries(runtimeEnv).map(([key, value]) => `${key}=${shq(value)}`).join(' ')} ` : ''
   const mcpValue = { command: node, args: [...MCP_NODE_ARGS, server], env: runtimeEnv }
   if (components.skill) {

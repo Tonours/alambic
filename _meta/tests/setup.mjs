@@ -390,7 +390,7 @@ else { process.stderr.write('error: unknown switch z'); process.exit(129) }
   assert(fs.readFileSync(path.join(home, '.agents/skills/alambic/SKILL.md'), 'utf8') === claudeSkill, 'shared skill wrong')
   const server = path.join(vault, '_meta/mcp/server.mjs')
   const claudeAdd = calls('claude').find((entry) => entry.argv[1] === 'add').argv
-  assert(JSON.stringify(claudeAdd) === JSON.stringify(['mcp', 'add', '-s', 'user', 'alambic', '-e', `ALAMBIC_ROOT=${vault}`, '--', NODE, FLAG, server]), `claude argv wrong: ${claudeAdd}`)
+  assert(JSON.stringify(claudeAdd) === JSON.stringify(['mcp', 'add', '-s', 'user', 'alambic', '-e', `ALAMBIC_ROOT=${vault}`, '-e', `ALAMBIC_STATE_DIR=${path.join(home, '.local/state/alambic')}`, '--', NODE, FLAG, server]), `claude argv wrong: ${claudeAdd}`)
   assert(readJson(path.join(home, '.claude.json')).mcpServers.alambic.env.ALAMBIC_ROOT === vault, 'claude mcp missing')
   assert(readJson(path.join(home, '.codex/stub-mcp.json')).alambic.command === NODE, 'codex mcp missing')
   const opencode = readJson(path.join(home, '.config/opencode/opencode.json'))
@@ -644,7 +644,7 @@ else { process.stderr.write('error: unknown switch z'); process.exit(129) }
   const unretired = await setup(vault, ['--uninstall', '--yes', '--json'], envFor(home12))
   assert(unretired.json.items.find((item) => item.id === 'cursor:hook')?.result === 'removed' && JSON.stringify(readJson(legacy12.hooksFile).hooks.beforeSubmitPrompt) === JSON.stringify([legacy12.user]), 'uninstall must remove a recorded cursor:hook and keep user entries')
 
-  const DEFAULT_ITEMS_SHA = '5294603c393fa19002c60ddce30e66b02eebfc6fa5a8900ee0034e097207b813'
+  const DEFAULT_ITEMS_SHA = 'b972671d7e1d5d69af051b624c4adf374df3a55672902edfd35a98e1bd166e19'
   const goldenItems = desiredItems(makeContext({ vault: '/fixed/vault', node: NODE, env: { HOME: '/fixed/home', PATH: '/usr/bin' } }), { harnesses: HARNESSES, components: { skill: true, mcp: true, shim: true, hook: true }, mcpScope: 'user' }).map(({ fingerprint, mcpScope, ...item }) => item)
   assert(crypto.createHash('sha256').update(JSON.stringify(goldenItems).replaceAll(NODE, '<node>')).digest('hex') === DEFAULT_ITEMS_SHA, 'explicit legacy user-scope setup items drifted from their frozen fingerprint')
   assert(claudeSkill.includes('\n# alambic vault\n') && claudeSkill.includes('description: Query the alambic vault (a compiled'), 'default skill must keep its alambic identity')
@@ -1008,6 +1008,24 @@ else { process.stderr.write('error: unknown switch z'); process.exit(129) }
   fs.symlinkSync('../Cellar/node/27.0.0', path.join(brew, 'opt/node'))
   assert(stableNode(versioned) === versioned, 'an opt link to another version keeps the running binary')
   assert(stableNode('/usr/local/bin/node') === '/usr/local/bin/node', 'a node outside a Cellar is kept')
+  const stateOf = (env, name) => {
+    const items = desiredItems(makeContext({ vault: '/srv/vault', node: NODE, name, env }), { harnesses: ['claude', 'codex', 'opencode', 'cursor'], components: { mcp: true, harvest: true, schedule: true }, mcpScope: 'user' })
+    const byItem = Object.fromEntries(items.map((item) => [item.id, item]))
+    const mcpStates = ['claude:mcp', 'codex:mcp', 'cursor:mcp'].map((id) => (byItem[id].value.env || byItem[id].value.environment).ALAMBIC_STATE_DIR).concat(byItem['opencode:mcp'].value.environment.ALAMBIC_STATE_DIR)
+    return { mcpStates, service: /Environment="ALAMBIC_STATE_DIR=([^"]+)"/.exec(byItem['systemd:service'].content)?.[1], harvest: /ALAMBIC_STATE_DIR='([^']+)'/.exec(byItem['claude:harvest'].value.hooks[0].command)?.[1], items }
+  }
+  const unnamedEnv = { HOME: '/a/home', PATH: '/usr/bin', ALAMBIC_SYSTEMCTL: '/a/systemctl' }
+  for (const env of [unnamedEnv, { ...unnamedEnv, ALAMBIC_STATE_DIR: '/a/custom-state' }]) {
+    const seen = stateOf(env, null)
+    assert(seen.service && seen.service === seen.harvest, `schedule and hook must share a state dir: ${seen.service} ${seen.harvest}`)
+    assert(seen.mcpStates.every((state) => state === seen.service), `every unnamed mcp entry must carry the schedule state dir ${seen.service}: ${JSON.stringify(seen.mcpStates)}`)
+  }
+  const namedSeen = stateOf(unnamedEnv, 'brain')
+  assert(namedSeen.mcpStates.every((state) => state === '/a/home/.local/state/alambic-brain') && namedSeen.service === namedSeen.harvest, 'named mcp entries keep their state dir')
+  const pinnedEnv = { ALAMBIC_ROOT: '/srv/vault', ALAMBIC_STATE_DIR: '/a/home/.local/state/alambic-brain' }
+  const namedById = Object.fromEntries(namedSeen.items.map((item) => [item.id, item]))
+  assert(JSON.stringify(namedById['claude:mcp'].value.env) === JSON.stringify(pinnedEnv) && JSON.stringify(namedById['codex:mcp'].value.env) === JSON.stringify(pinnedEnv) && JSON.stringify(namedById['cursor:mcp'].value.env) === JSON.stringify(pinnedEnv) && JSON.stringify(namedById['opencode:mcp'].value.environment) === JSON.stringify(pinnedEnv), 'named mcp env is exactly the root and the state dir')
+  assert(namedById['claude:harvest'].value.hooks[0].command.startsWith("ALAMBIC_ROOT='/srv/vault' ALAMBIC_STATE_DIR='/a/home/.local/state/alambic-brain' "), 'named harvest hook keeps its env prefix')
   console.log('setup: ok')
 } finally {
   fs.rmSync(temp, { recursive: true, force: true })
