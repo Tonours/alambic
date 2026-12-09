@@ -1026,6 +1026,95 @@ else { process.stderr.write('error: unknown switch z'); process.exit(129) }
   const namedById = Object.fromEntries(namedSeen.items.map((item) => [item.id, item]))
   assert(JSON.stringify(namedById['claude:mcp'].value.env) === JSON.stringify(pinnedEnv) && JSON.stringify(namedById['codex:mcp'].value.env) === JSON.stringify(pinnedEnv) && JSON.stringify(namedById['cursor:mcp'].value.env) === JSON.stringify(pinnedEnv) && JSON.stringify(namedById['opencode:mcp'].value.environment) === JSON.stringify(pinnedEnv), 'named mcp env is exactly the root and the state dir')
   assert(namedById['claude:harvest'].value.hooks[0].command.startsWith("ALAMBIC_ROOT='/srv/vault' ALAMBIC_STATE_DIR='/a/home/.local/state/alambic-brain' "), 'named harvest hook keeps its env prefix')
+  const engineB = path.join(temp, 'engine-b')
+  writeExec(path.join(engineB, '_meta/alambic.mjs'), fs.readFileSync(path.join(engine, '_meta/alambic.mjs'), 'utf8'))
+  writeExec(path.join(engineB, '_meta/alambic'), fs.readFileSync(path.join(engine, '_meta/alambic'), 'utf8'))
+  const homeW = freshHome('home-engine-switch')
+  const envW = envFor(homeW)
+  const switchArgs = ['--yes', '--harness', 'claude,codex,opencode,cursor', '--name', 'sw', '--vault', brain, '--json']
+  const serverA = path.join(engine, '_meta/mcp/server.mjs')
+  const serverB = path.join(engineB, '_meta/mcp/server.mjs')
+  const mcpServers = () => ({
+    claude: readJson(path.join(homeW, '.claude.json')).mcpServers['alambic-sw'].args.at(-1),
+    codex: readJson(path.join(homeW, '.codex/stub-mcp.json'))['alambic-sw'].args.at(-1),
+    opencode: readJson(path.join(homeW, '.config/opencode/opencode.json')).mcp['alambic-sw'].command.at(-1),
+    cursor: readJson(path.join(homeW, '.cursor/mcp.json')).mcpServers['alambic-sw'].args.at(-1),
+  })
+  const everyServer = (server) => Object.values(mcpServers()).every((value) => value === server)
+  assert((await setup(engine, ['--mcp-scope', 'user', ...switchArgs], envW)).code === 0 && everyServer(serverA), 'engine switch fixture: mcp installed from engine A')
+  const switched = await setup(engineB, switchArgs, envW)
+  assert(switched.code === 0 && fs.readFileSync(path.join(homeW, '.local/bin/alambic-sw'), 'utf8').includes(path.join(engineB, '_meta/alambic.mjs')), `rerun from engine B must refresh the shim: ${switched.out}`)
+  assert(everyServer(serverB), `rerun without --mcp must refresh recorded mcp items to the running engine: ${JSON.stringify(mcpServers())}`)
+  assert(readJson(path.join(homeW, '.local/state/alambic/setup-sw.json')).items.filter((item) => item.kind === 'mcp').length === 4, 'refreshed mcp items stay recorded')
+  const optedOut = await setup(engine, ['--no-mcp', ...switchArgs], envW)
+  assert(optedOut.code === 0 && everyServer(serverB) && !optedOut.json.actions.some((action) => action.kind === 'mcp'), `--no-mcp must leave recorded mcp items untouched: ${JSON.stringify(mcpServers())}`)
+  const edited = readJson(path.join(homeW, '.cursor/mcp.json'))
+  edited.mcpServers['alambic-sw'].command = '/user/edited-node'
+  fs.writeFileSync(path.join(homeW, '.cursor/mcp.json'), JSON.stringify(edited))
+  const drifted = await setup(engine, switchArgs, envW)
+  const cursorEntry = () => readJson(path.join(homeW, '.cursor/mcp.json')).mcpServers['alambic-sw']
+  assert(cursorEntry().command === '/user/edited-node' && cursorEntry().args.at(-1) === serverB, `a drifted mcp entry must never be overwritten: ${drifted.out}`)
+  assert(drifted.code === 0 && byId(drifted.json)['cursor:mcp'].status === 'collision' && ['claude', 'codex', 'opencode'].every((harness) => mcpServers()[harness] === serverA), `a refresh nobody asked for must not fail the rerun, and healthy items still refresh: ${drifted.out}`)
+  assert(drifted.json.warnings.some((warning) => warning.startsWith('cursor:mcp') && warning.includes('left as is')), `the skipped refresh must be a warning: ${JSON.stringify(drifted.json.warnings)}`)
+  const explicit = await setup(engineB, ['--mcp', ...switchArgs], envW)
+  assert(explicit.code === 1 && byId(explicit.json)['cursor:mcp'].status === 'collision' && cursorEntry().command === '/user/edited-node', `an explicit --mcp keeps the failing exit: ${explicit.out}`)
+  const noBinaries = await setup(engine, switchArgs, { ...envW, PATH: '/usr/bin:/bin' })
+  assert(noBinaries.code === 0 && noBinaries.json.warnings.some((warning) => warning.startsWith('claude:mcp') || warning.startsWith('codex:mcp')), `a refused read on a plain rerun is a warning: ${noBinaries.out}`)
+
+  const scopeEnv = envFor(freshHome('home-scope-refresh'))
+  for (const scope of ['project', 'local']) {
+    const scoped = ['--yes', '--harness', 'claude', '--name', `s${scope}`, '--vault', brain, '--json']
+    const file = scope === 'project' ? path.join(gitProject, '.mcp.json') : path.join(scopeEnv.HOME, '.claude.json')
+    const entry = () => scope === 'project' ? readJson(file).mcpServers[`alambic-s${scope}`] : readJson(file).projects[gitProject].mcpServers[`alambic-s${scope}`]
+    assert((await setup(engine, ['--mcp-scope', scope, '--mcp-project', gitProject, ...scoped], scopeEnv)).code === 0 && entry().args.at(-1) === serverA, `${scope} fixture installed`)
+    const refreshed = await setup(engineB, scoped, scopeEnv)
+    assert(refreshed.code === 0 && entry().args.at(-1) === serverB && byId(refreshed.json)['claude:mcp'].mcpScope === scope, `a recorded ${scope} scope is refreshed in place: ${refreshed.out}`)
+  }
+
+  const homePartial = freshHome('home-partial')
+  const envPartial = envFor(homePartial)
+  const partialArgs = ['--yes', '--harness', 'claude,codex,cursor', '--name', 'pa', '--vault', brain, '--json']
+  assert((await setup(engine, ['--mcp-scope', 'user', '--yes', '--harness', 'claude', ...partialArgs.slice(3)], envPartial)).code === 0, 'partial fixture installed')
+  const partialRun = await setup(engineB, partialArgs, envPartial)
+  assert(partialRun.code === 0 && readJson(path.join(homePartial, '.claude.json')).mcpServers['alambic-pa'].args.at(-1) === serverB, `the recorded claude entry refreshes: ${partialRun.out}`)
+  assert(!fs.existsSync(path.join(homePartial, '.codex/stub-mcp.json')) && !fs.existsSync(path.join(homePartial, '.cursor/mcp.json')) && !partialRun.json.actions.some((action) => action.kind === 'mcp' && action.harnesses[0] !== 'claude'), 'harnesses without a recorded mcp item get none')
+
+  const homeOnly = freshHome('home-excluded')
+  const envOnly = envFor(homeOnly)
+  const onlyArgs = ['--yes', '--name', 'ex', '--vault', brain, '--json']
+  assert((await setup(engine, ['--mcp-scope', 'user', '--harness', 'claude,codex', ...onlyArgs], envOnly)).code === 0, 'exclusion fixture installed')
+  const onlyClaude = await setup(engineB, ['--harness', 'claude', ...onlyArgs], envOnly)
+  assert(onlyClaude.code === 0 && readJson(path.join(homeOnly, '.claude.json')).mcpServers['alambic-ex'].args.at(-1) === serverB && readJson(path.join(homeOnly, '.codex/stub-mcp.json'))['alambic-ex'].args.at(-1) === serverA && !onlyClaude.json.warnings.some((warning) => warning.startsWith('codex:mcp')), `a recorded harness excluded by --harness is left alone: ${onlyClaude.out}`)
+
+  const dryRefresh = await setup(engineB, ['--dry-run', '--harness', 'claude,codex', ...onlyArgs.slice(1)], envOnly)
+  assert(byId(dryRefresh.json)['codex:mcp'].status === 'update' && readJson(path.join(homeOnly, '.codex/stub-mcp.json'))['alambic-ex'].args.at(-1) === serverA, `--dry-run plans the refresh without writing: ${dryRefresh.out}`)
+
+  const homeGone = freshHome('home-undetected')
+  const claudeOnlyBin = path.join(temp, 'claude-only-bin')
+  fs.mkdirSync(claudeOnlyBin)
+  fs.symlinkSync(path.join(stubBin, 'claude'), path.join(claudeOnlyBin, 'claude'))
+  const envGone = envFor(homeGone, { PATH: `${claudeOnlyBin}:/bin` })
+  assert((await setup(engine, ['--mcp-scope', 'user', '--harness', 'claude,cursor', '--yes', '--name', 'gone', '--vault', brain, '--json'], envGone)).code === 0, 'undetected fixture installed')
+  fs.rmSync(path.join(homeGone, '.cursor'), { recursive: true })
+  const undetected = await setup(engineB, ['--yes', '--name', 'gone', '--vault', brain, '--json'], envGone)
+  assert(undetected.code === 0 && readJson(path.join(homeGone, '.claude.json')).mcpServers['alambic-gone'].args.at(-1) === serverB && undetected.json.warnings.some((warning) => warning.startsWith('cursor:mcp') && warning.includes('not detected')), `an undetected recorded harness is a warning, not a silent skip: ${undetected.out}`)
+  const homeFail = freshHome('home-refresh-fails')
+  const failArgs = ['--yes', '--harness', 'claude', '--name', 'fl', '--vault', brain, '--json']
+  assert((await setup(engine, ['--mcp-scope', 'user', ...failArgs], envFor(homeFail))).code === 0, 'failing-add fixture installed')
+  const failedPlain = await setup(engineB, failArgs, envFor(homeFail, { STUB_FAIL: 'claude:add' }))
+  assert(failedPlain.code === 0 && byId(failedPlain.json)['claude:mcp'].result === 'failed' && failedPlain.json.warnings.some((warning) => warning.startsWith('claude:mcp') && warning.includes('failed')), `a failed implicit refresh is a warning, not an exit code: ${failedPlain.out}`)
+  const failedExplicit = await setup(engineB, ['--mcp', ...failArgs], envFor(homeFail, { STUB_FAIL: 'claude:add' }))
+  assert(failedExplicit.code === 1 && byId(failedExplicit.json)['claude:mcp'].result === 'failed', `an explicit --mcp keeps the failing exit: ${failedExplicit.out}`)
+
+  const homeProject = freshHome('home-project-gone')
+  const envProject = envFor(homeProject)
+  const goneDir = path.join(temp, 'project-gone')
+  fs.mkdirSync(goneDir)
+  const goneArgs = ['--yes', '--harness', 'claude', '--name', 'pg', '--vault', brain, '--json']
+  assert((await setup(engine, ['--mcp-scope', 'project', '--mcp-project', goneDir, ...goneArgs], envProject)).code === 0, 'project-gone fixture installed')
+  fs.rmSync(goneDir, { recursive: true })
+  const goneRun = await setup(engineB, goneArgs, envProject)
+  assert(goneRun.code === 0 && goneRun.json.warnings.some((warning) => warning.startsWith('claude:mcp') && warning.includes('left as is')), `a recorded project that is gone warns and exits 0: ${goneRun.out}`)
   console.log('setup: ok')
 } finally {
   fs.rmSync(temp, { recursive: true, force: true })
