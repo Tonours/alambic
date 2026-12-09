@@ -44,3 +44,25 @@ for (const [name, errors, expected] of supersessionCases) {
   }
 }
 process.stdout.write(`supersession fixtures: ${supersessionCases.length}\n`)
+
+const layoutVault = fs.mkdtempSync(path.join(os.tmpdir(), 'alambic-layout-'))
+for (const dir of ['kb', 'ref', 'docs', '_meta']) fs.mkdirSync(path.join(layoutVault, dir))
+for (const file of ['CLAUDE.md', 'AGENTS.md', 'README.md']) fs.writeFileSync(path.join(layoutVault, file), '# fixture\n')
+fs.copyFileSync(path.join(root, '_meta/note.schema.json'), path.join(layoutVault, '_meta/note.schema.json'))
+fs.writeFileSync(path.join(layoutVault, 'kb/_index.md'), '# Index\n')
+const layoutErrors = () => validateVault(layoutVault, { strict: true }).errors.filter((error) => error.field === 'layout' && error.message.startsWith('unsupported top-level'))
+fs.mkdirSync(path.join(layoutVault, 'scripts'))
+const scriptsErrors = layoutErrors()
+fs.rmdirSync(path.join(layoutVault, 'scripts'))
+fs.mkdirSync(path.join(layoutVault, 'unknown-dir'))
+const unknownErrors = layoutErrors()
+fs.rmSync(layoutVault, { recursive: true, force: true })
+if (scriptsErrors.length !== 0) {
+  process.stderr.write('layout fixture failed: scripts/ must be an allowed top-level directory\n')
+  process.exitCode = 1
+}
+if (unknownErrors.length !== 1 || unknownErrors[0].file !== 'unknown-dir') {
+  process.stderr.write('layout fixture failed: unknown top-level directory must be refused\n')
+  process.exitCode = 1
+}
+process.stdout.write('layout fixtures: 2\n')

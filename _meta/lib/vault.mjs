@@ -250,7 +250,7 @@ export function invalidateManifest(root) {
 // Content dirs: kb/ref/docs/_meta. Scratch: ideas/ (product notes, not durable kb).
 // Infrastructure dotdirs: .git/.workflow/.obsidian/.trash/.pi — never durable knowledge.
 export const ALLOWED_TOP_LEVEL_DIRS = new Set([
-  'kb', 'ref', 'docs', '_meta', 'ideas', 'node_modules',
+  'kb', 'ref', 'docs', '_meta', 'scripts', 'ideas', 'node_modules',
   // Local harness / VCS infrastructure (not durable knowledge)
   '.git', '.github', '.workflow', '.obsidian', '.trash', '.pi',
 ])
@@ -375,7 +375,7 @@ export function validateVault(root, { strict = false } = {}) {
           file: entry.name,
           field: 'layout',
           message: `unsupported top-level directory '${entry.name}'`,
-          remediation: 'keep only kb/, ref/, docs/, _meta/ (plus .git/.workflow/.obsidian/.trash/.pi)',
+          remediation: 'keep only kb/, ref/, docs/, _meta/, scripts/ (plus .git/.workflow/.obsidian/.trash/.pi)',
         })
       }
     } else if (!ALLOWED_ROOT_FILES.has(entry.name) && !entry.name.startsWith('.')) {
