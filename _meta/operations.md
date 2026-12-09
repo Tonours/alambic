@@ -161,6 +161,42 @@ a `kb/`) while running this checkout's engine. Named sets never touch the
 default `alambic` one. `--prompt-hook` stays with the default set only.
 `doctor` checks every set recorded for the vault it runs in.
 
+## Engine sync
+
+A vault carries its own copy of the engine under `_meta/`. To update it from
+an alambic checkout, run inside the vault:
+
+```bash
+_meta/engine-sync.sh [--from DIR] [--check] [--overwrite-local]
+```
+
+The source is `--from`, else `$ALAMBIC_ENGINE_SOURCE`, else `~/work/alambic`,
+and its tracked tree must be clean. The command copies the source's tracked
+files under `_meta/`, plus `package.json`, `npm-shrinkwrap.json` and
+`.github/workflows/alambic-sidekick-daily.yml`, with their file modes. Vault
+data stays put: `_meta/evals/`, `_meta/enrich-ledger.json`,
+`_meta/technical-attention-policy.json`, `_meta/youtube-knowledge-sources.tsv`
+and the lock itself. Files listed in the previous lock that left the source are
+deleted; nothing else is touched.
+
+`_meta/engine.lock.json` records the source, its commit and, per file, a
+sha256 and a mode. The source is the checkout's `remote.origin.url` with
+credentials and a trailing `.git` removed, or its real path when it has no
+remote:
+
+```json
+{ "version": 1, "source": "https://host.example/org/alambic", "commit": "<sha>",
+  "files": { "_meta/alambic.mjs": { "sha256": "<hex>", "mode": "0644" } } }
+```
+
+Without `--overwrite-local` a sync refuses, naming the files, when one of them
+differs from the lock or when this is the first sync. Checkouts at different paths count as the same
+source; only two different remote URLs refuse.
+`--check` exits 1 naming files whose bytes or mode differ from the lock. With
+`--from` it also fails when a file differs from the source tree at the locked
+commit, or when the source head is not the locked commit. `doctor` warns about
+every drifted locked file and never fails on it.
+
 ## Who writes what
 
 | Run | Where | When | Writes to `kb/` |

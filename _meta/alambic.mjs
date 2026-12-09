@@ -311,6 +311,8 @@ try {
     const { doctorSetup } = await import('./lib/setup.mjs')
     const setup = doctorSetup(ROOT)
     const inbox = inboxHygiene(ROOT)
+    const { engineStatus } = await import('./lib/engine-sync.mjs')
+    const engine = engineStatus(ROOT)
     const report = {
       ok: validation.ok && sources.ok && obsidian.ok,
       root: ROOT,
@@ -320,6 +322,7 @@ try {
       obsidian,
       inbox,
       setup,
+      engine,
     }
     if (json) output(report, true)
     else {
@@ -336,6 +339,8 @@ try {
       lines.push(...inbox.warnings.map((warning) => `  - warning: ${warning}`))
       lines.push(`setup: ${setup.installed ? (setup.warnings.length ? 'warnings' : 'ok') : 'not installed (run _meta/alambic setup)'}`)
       lines.push(...setup.warnings.map((warning) => `  - warning: ${warning}`))
+      lines.push(`engine: ${engine.locked ? (engine.drifted.length ? 'drifted from lock' : `locked, ${engine.files} files`) : 'not locked'}`)
+      lines.push(...engine.drifted.map((entry) => `  - warning: engine file drifted from lock: ${entry}`))
       output(lines.join('\n'))
     }
     if (!report.ok) process.exitCode = 1
