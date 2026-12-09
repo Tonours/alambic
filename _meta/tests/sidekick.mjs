@@ -1132,6 +1132,22 @@ try {
     strict.equal(typeof report.retry_guard_error, 'string', 'a retry guard that could not be written is reported')
     fs.rmSync(path.join(alambicStateDir(), 'sidekick', 'rolled-back.json'), { recursive: true })
   }
+
+  {
+    const vault = makeExpiryVault()
+    const names = Array.from({ length: 25 }, (_, index) => `old${String(index).padStart(2, '0')}.md`)
+    names.forEach((name, index) => writeDraft(vault, name, { raw: deadDraft(`created: ${isoAgo(100 - index)}`) }))
+    const dry = await walk(vault, { apply: false, maxFreeform: 50 })
+    strict.equal(dry.would_expire.length, 20, 'a dry run counts at most the per-run cap')
+    strict.deepEqual(dry.would_expire, names.slice(0, 20).map((name) => `docs/inbox/ai/${name}`), 'the oldest drafts expire first')
+    strict.equal(dry.freeform.kept_by_reason.expiry_cap, 5)
+    const real = await walk(vault, { maxFreeform: 50 })
+    strict.equal(real.expired.length, 20, 'an apply run expires at most the per-run cap')
+    strict.equal(real.freeform.kept_by_reason.expiry_cap, 5)
+    for (const name of names.slice(20)) strict.equal(present(vault, `docs/inbox/ai/${name}`), true, 'drafts past the cap stay in the inbox')
+    const next = await walk(vault, { maxFreeform: 50 })
+    strict.equal(next.expired.length, 5, 'the next run takes the rest')
+  }
 } finally {
   for (const vault of expiryVaults) fs.rmSync(vault, { recursive: true, force: true })
 }
