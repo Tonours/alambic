@@ -341,6 +341,7 @@ try {
         `obsidian: ${obsidian.installed ? (obsidian.ok ? 'ok' : 'misconfigured') : 'not installed'}`,
       ]
       if (obsidian.issues.length) lines.push(...obsidian.issues.map((issue) => `  - ${issue}`))
+      lines.push(...obsidian.warnings.map((warning) => `  - warning: ${warning}`))
       lines.push(`inbox: ${inbox.count} staged, oldest ${inbox.oldest_days} days, ${inbox.older_than_14_days} older than 14 days`)
       lines.push(...inbox.warnings.map((warning) => `  - warning: ${warning}`))
       lines.push(`setup: ${setup.installed ? (setup.warnings.length ? 'warnings' : 'ok') : 'not installed (run _meta/alambic setup)'}`)

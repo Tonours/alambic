@@ -108,7 +108,8 @@ check('bootstrap check reports installed local config when present', () => {
     assert.equal(report.ok, true, report.issues.join('; '))
   } else {
     assert.equal(report.installed, false)
-    assert.equal(report.ok, false)
+    assert.equal(report.ok, true)
+    assert.equal(report.state, 'absent')
   }
 })
 

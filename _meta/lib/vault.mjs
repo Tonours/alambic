@@ -371,7 +371,7 @@ export function checkObsidianBootstrap(root) {
   const defaultsDir = path.join(root, '_meta/obsidian/defaults')
   const issues = []
   if (!fs.existsSync(defaultsDir)) {
-    return { ok: false, installed: false, issues: ['missing _meta/obsidian/defaults'] }
+    return { ok: false, installed: false, state: 'failed', issues: ['missing _meta/obsidian/defaults'], warnings: [] }
   }
   const required = ['app.json', 'core-plugins.json', 'community-plugins.json', 'templates.json', 'bookmarks.json']
   for (const name of required) {
@@ -380,8 +380,8 @@ export function checkObsidianBootstrap(root) {
   const localDir = path.join(root, '.obsidian')
   const installed = fs.existsSync(localDir)
   if (!installed) {
-    issues.push('.obsidian/ is not installed; run _meta/bootstrap-obsidian.sh')
-    return { ok: false, installed: false, issues }
+    const warnings = ['.obsidian/ is not installed (optional; run _meta/bootstrap-obsidian.sh to enable it)']
+    return { ok: issues.length === 0, installed: false, state: issues.length ? 'failed' : 'absent', issues, warnings }
   }
   try {
     const core = JSON.parse(fs.readFileSync(path.join(localDir, 'core-plugins.json'), 'utf8'))
@@ -400,7 +400,7 @@ export function checkObsidianBootstrap(root) {
   } catch (error) {
     issues.push(`invalid local Obsidian config: ${error.message}`)
   }
-  return { ok: issues.length === 0, installed: true, issues }
+  return { ok: issues.length === 0, installed: true, state: issues.length === 0 ? 'ok' : 'failed', issues, warnings: [] }
 }
 
 export function validateVault(root, { strict = false } = {}) {
