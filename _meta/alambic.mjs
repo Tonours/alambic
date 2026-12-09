@@ -557,8 +557,9 @@ try {
     const human = humanTerminal()
     const file = path.join(dir, 'feedback', human ? 'counts.json' : 'agent-counts.json')
     const counts = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { version: 1, hit: 0, miss: 0, stale: 0, wrong: 0 }
+    const { stampSince } = await import('./lib/loop-pulse.mjs')
+    stampSince(counts)
     counts[status] += 1
-    if (!counts.since) counts.since = new Date().toISOString().slice(0, 10)
     counts.updated_at = new Date().toISOString()
     atomicJson(file, counts)
     output(`feedback: ${status} (${human ? 'human' : 'agent'} counter: ${path.basename(file)})`)
@@ -602,7 +603,7 @@ try {
     if (!report.ok) process.exitCode = 1
   } else if (command === 'status' || command === 'loop') {
     const { loadLatestPulse, pulseFreshness, readFeedbackCounts, runLivingLoopPulse, sumFeedback } = await import('./lib/loop-pulse.mjs')
-    const sinceText = (counts) => (counts.since ? ` since ${counts.since} on this machine` : '')
+    const sinceText = (counts) => (counts.since ? ` since ${counts.since} on this machine` : sumFeedback(counts) > 0 ? ' since unknown on this machine' : '')
     const json = has('--json')
     // CI / automated hygiene pulse (never fabricates human reviews or human feedback).
     const ci = has('--ci')

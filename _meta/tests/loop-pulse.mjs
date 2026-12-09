@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { runLivingLoopPulse, seedShadowProposalsFromGraphLint } from '../lib/loop-pulse.mjs'
+import { recordEvalFeedback, runLivingLoopPulse, seedShadowProposalsFromGraphLint } from '../lib/loop-pulse.mjs'
 import { buildGraph } from '../lib/graph-builder.mjs'
 import { checkGraphLint } from '../lib/graph-linter.mjs'
 
@@ -144,6 +144,15 @@ assert(malformedReport?.living_loop?.agent_feedback_total === 0, `a malformed ag
 
 const pulseTrap = path.join(path.dirname(vaultCopy), 'pulse-trap')
 fs.writeFileSync(path.join(vaultCopy, '_meta/alambic'), `#!/bin/sh\necho hit >> '${pulseTrap}'\nexit 0\n`, { mode: 0o755 })
+const evalCounts = path.join(feedbackDir, 'eval-counts.json')
+fs.rmSync(evalCounts, { force: true })
+recordEvalFeedback({ ok: true })
+assert(JSON.parse(fs.readFileSync(evalCounts, 'utf8')).since === new Date().toISOString().slice(0, 10), 'a new eval count file gets since')
+fs.writeFileSync(evalCounts, `${JSON.stringify({ version: 1, hit: 5, miss: 1, stale: 0, wrong: 0 })}\n`)
+recordEvalFeedback({ ok: true })
+const oldEval = JSON.parse(fs.readFileSync(evalCounts, 'utf8'))
+assert(oldEval.hit === 6 && !('since' in oldEval), `an older eval count file keeps since unknown: ${JSON.stringify(oldEval)}`)
+fs.rmSync(evalCounts, { force: true })
 const evalPulse = runLivingLoopPulse(vaultCopy, { seedProposals: false, runEvals: true, writeInbox: false, writePulseFile: false })
 assert(!fs.existsSync(pulseTrap), 'the eval pulse never starts a script found in the content root')
 assert(evalPulse.eval?.ok === true, `the eval pulse runs the engine suites: ${JSON.stringify(evalPulse.eval)}`)
