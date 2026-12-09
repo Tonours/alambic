@@ -90,10 +90,12 @@ function sha256(value) {
 const INBOX_SKELETON = new Set(['README.md', '.gitkeep'])
 const INIT_SKIP = new Set(['.git', 'node_modules', '.obsidian', '.trash', '.pi', '.workflow', '.leak-patterns', 'PLAN.md', '.cache', 'loop-pulse.latest.json', 'derived-graph.json', '.DS_Store'])
 const MAINTAINER_ONLY = ['docs/plan/', 'docs/research/', '.github/workflows/review-dispatch.yml']
+const ENGINE_LOCK = '_meta/engine.lock.json'
 
 function publishable(rel) {
   const posix = rel.split(path.sep).join('/')
   if (MAINTAINER_ONLY.some((entry) => posix === entry || (entry.endsWith('/') && posix.startsWith(entry)))) return false
+  if (posix === ENGINE_LOCK) return false
   return !posix.startsWith('docs/inbox/') || INBOX_SKELETON.has(path.posix.basename(posix))
 }
 
