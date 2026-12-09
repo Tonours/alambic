@@ -705,7 +705,7 @@ else { process.stderr.write('error: unknown switch z'); process.exit(129) }
   const launchctlStub = path.join(stubBin, 'launchctl-stub')
   writeExec(launchctlStub, LAUNCHCTL_STUB)
   const homeS = freshHome('home-schedule')
-  const envS = envFor(homeS, { ALAMBIC_LAUNCHCTL: launchctlStub, CODEX_HOME: path.join(homeS, 'codex-home'), TYPESAFE_API_KEY: CANARY })
+  const envS = envFor(homeS, { ALAMBIC_LAUNCHCTL: launchctlStub, CODEX_HOME: path.join(homeS, 'codex-home'), OPENCODE_DATA_DIR: path.join(homeS, 'opencode-data'), TYPESAFE_API_KEY: CANARY })
   const settingsS = path.join(homeS, '.claude/settings.json')
   fs.mkdirSync(path.dirname(settingsS), { recursive: true })
   fs.writeFileSync(settingsS, JSON.stringify({ hooks: { SessionEnd: [{ hooks: [{ type: 'command', command: 'echo bye' }] }] } }, null, 2))
@@ -720,7 +720,7 @@ else { process.stderr.write('error: unknown switch z'); process.exit(129) }
   const plistText = fs.readFileSync(plist, 'utf8')
   assert(mode(plist) === 0o644 && !plistText.includes(CANARY) && !plistText.includes('TYPESAFE'), 'plist must be 0644 and carry no secret')
   assert(plistText.includes('<string>/bin/zsh</string><string>-lc</string>') && plistText.includes('<key>Hour</key><integer>6</integer><key>Minute</key><integer>30</integer>'), 'plist program and calendar wrong')
-  assert(plistText.includes(`<key>CODEX_HOME</key><string>${envS.CODEX_HOME}</string>`) && !plistText.includes('CLAUDE_CONFIG_DIR'), 'plist must carry only the session-dir variables set at setup')
+  assert(plistText.includes(`<key>CODEX_HOME</key><string>${envS.CODEX_HOME}</string>`) && plistText.includes(`<key>OPENCODE_DATA_DIR</key><string>${envS.OPENCODE_DATA_DIR}</string>`) && !plistText.includes('CLAUDE_CONFIG_DIR'), 'plist must carry only the session-dir variables set at setup')
   assert(JSON.stringify(calls('launchctl').map((entry) => entry.argv[0])) === JSON.stringify(['bootout', 'bootstrap']) && calls('launchctl')[1].argv[1] === `gui/${process.getuid()}`, `launchctl sequence wrong: ${JSON.stringify(calls('launchctl'))}`)
   assert(loaded()[label] === plistText, 'agent must be bootstrapped')
   if (process.platform === 'darwin') {
