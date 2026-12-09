@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { declaredSuites, runNightly } from '../lib/nightly.mjs'
 
 const root = path.resolve(process.argv[2] || '.')
 const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'alambic-nightly-')))
@@ -25,9 +26,9 @@ const git = (argv, cwd = vault) => {
   assert.equal(result.status, 0, `git ${argv.join(' ')}: ${result.stderr}`)
   return result.stdout.trim()
 }
-const nightly = (argv = ['--push']) => {
-  const result = cli(['nightly', ...argv, '--json'])
-  try { return { status: result.status, ...JSON.parse(result.stdout) } } catch { assert.fail(`nightly output is not JSON: ${result.stdout}${result.stderr}`) }
+const nightly = (argv = ['--push'], suites = ['attention-compile']) => {
+  const report = runNightly(vault, { push: argv.includes('--push'), dryRun: argv.includes('--dry-run'), env, suites })
+  return { status: report.ok ? 0 : 1, ...report }
 }
 const remoteCount = () => Number(git(['rev-list', '--count', 'main'], remote))
 const rich = 'We decided the lexical cache keeps raw fields because the root cause was _meta/lib/vault.mjs:42 and _meta/alambic.mjs:10. The fix passes and validated green. Decision: convention is lowercase tags. Also _meta/lib/harvest.mjs:5 confirms it.'
@@ -52,8 +53,6 @@ try {
   fs.writeFileSync(path.join(vault, 'kb/eval-anchor.md'), '---\ntype: reference\nstatus: verified\nsummary: "Anchor note for the nightly eval gate fixture"\nsources:\n  - "https://docs.example.org/eval-anchor"\ncreated: 2026-09-24\nupdated: 2026-09-24\ntags:\n  - retrieval\n---\n\n# Plumbus dinglebop fleeb\n\nThe plumbus dinglebop fleeb anchor answers the fixture eval queries.\n')
   fs.writeFileSync(path.join(vault, '_meta/evals/attention-compile.tsv'), `query\texpected\tkind\n${'plumbus dinglebop fleeb\tkb/eval-anchor.md\tlexical\n'.repeat(5)}`)
   fs.appendFileSync(path.join(vault, 'kb/_index.md'), '\n- [[eval-anchor]]\n')
-  const runSh = path.join(vault, '_meta/tests/run.sh')
-  fs.writeFileSync(runSh, `${fs.readFileSync(runSh, 'utf8').split('\n').filter((line) => !/ eval --suite /.test(line)).join('\n')}\n"$ROOT/_meta/alambic" eval --suite attention-compile\n`)
   git(['init', '-q', '-b', 'main'])
   git(['add', '-A'])
   git(['commit', '-q', '-m', 'init'])
@@ -149,29 +148,25 @@ try {
   git(['rm', '-q', 'kb/broken-note.md'])
   git(['commit', '-q', '-m', 'unbroken'])
   git(['push', '-q', 'origin', 'main'])
-  const runner = path.join(vault, '_meta/tests/run.sh')
-  const listed = fs.readFileSync(runner, 'utf8')
-  assert.match(listed, /eval --suite /, 'the vault lists its eval suites')
-  fs.writeFileSync(runner, `${listed}"$ROOT/_meta/alambic" eval --suite missing-suite\n`)
-  git(['commit', '-q', '-am', 'missing suite'])
-  git(['push', '-q', 'origin', 'main'])
+  const engineList = declaredSuites(fs.readFileSync(path.join(root, '_meta/tests/run.sh'), 'utf8'))
+  assert.ok(engineList.suites?.includes('attention-compile') && engineList.suites.length >= 20, 'the engine declares its eval suites')
   writeSession('s5.jsonl', 'claude-s5')
-  const redEval = nightly()
+  const redEval = nightly(['--push'], ['attention-compile', 'missing-suite'])
   assert.equal(redEval.ok, false)
   assert.match(redEval.reason, /red gates: evals/, JSON.stringify(redEval))
   assert.match(redEval.steps.find((item) => item.name === 'evals').error, /missing-suite/)
   assert.equal(redEval.commit, null, 'a red eval blocks the commit')
-  for (const [label, text, error] of [['dynamic suite', `${listed}"$ROOT/_meta/alambic" eval --suite "$SUITE"\n`, /unparsed eval suite/], ['chained suites', `${listed}"$ROOT/_meta/alambic" eval --suite missing-suite; "$ROOT/_meta/alambic" eval --suite attention-compile\n`, /missing-suite/], ['no suites', listed.split('\n').filter((line) => !/ eval --suite /.test(line)).join('\n'), /no eval suites/]]) {
-    fs.writeFileSync(runner, text)
-    git(['commit', '-q', '-am', label])
-    git(['push', '-q', 'origin', 'main'])
-    const blind = nightly()
-    assert.match(blind.reason || '', /red gates: evals/, label)
-    assert.match(blind.steps.find((item) => item.name === 'evals').error, error, label)
+  const quoted = '"$ROOT/_meta/alambic" eval --suite "a-one"\n"$ROOT/_meta/alambic" eval --suite a-two\n'
+  assert.deepEqual(declaredSuites(quoted).suites, ['a-one', 'a-two'])
+  assert.match(declaredSuites('"$ROOT/_meta/alambic" eval --suite "$SUITE"\n').error, /unparsed eval suite/)
+  assert.deepEqual(declaredSuites('"$ROOT/_meta/alambic" eval --suite a-one; "$ROOT/_meta/alambic" eval --suite a-two\n').suites, ['a-one', 'a-two'], 'chained declarations are each run')
+  assert.match(declaredSuites('echo none\n').error, /no eval suites/)
+  assert.deepEqual(declaredSuites('# "$ROOT/_meta/alambic" eval --suite hidden\n  # eval --suite hidden-too\n"$ROOT/_meta/alambic" eval --suite shown\n').suites, ['shown'], 'commented lines are skipped')
+  for (const bad of [[], 'attention-compile', [''], [1], ['attention-compile', null]]) {
+    const refused = nightly(['--dry-run'], bad)
+    assert.equal(refused.ok, false, `suites ${JSON.stringify(bad)} is an error`)
+    assert.match(refused.steps.find((item) => item.name === 'evals').error, /non-empty array/)
   }
-  fs.writeFileSync(runner, listed.replace(/eval --suite ([\w-]+)/g, 'eval --suite "$1"'))
-  git(['commit', '-q', '-am', 'quoted suites'])
-  git(['push', '-q', 'origin', 'main'])
   const compileSet = path.join(vault, '_meta/evals/attention-compile.tsv')
   const compileText = fs.readFileSync(compileSet, 'utf8')
   fs.writeFileSync(compileSet, compileText.replace(/\tkb\/[^\t]+\.md\t/, '\tkb/vault-only-missing-note.md\t'))
@@ -432,6 +427,68 @@ try {
   const locked = nightly()
   assert.equal(locked.locked, true)
   fs.rmSync(path.join(state, 'harvest/lock'), { recursive: true })
+  const alien = path.join(temp, 'alien')
+  const alienRemote = path.join(temp, 'alien-remote.git')
+  const hits = path.join(temp, 'sentinel-hits')
+  const stubs = path.join(temp, 'stubs')
+  const npmCalls = path.join(temp, 'npm-calls')
+  fs.mkdirSync(hits)
+  fs.mkdirSync(stubs)
+  fs.writeFileSync(path.join(stubs, 'npm'), `#!/bin/sh\necho "$@" >> '${npmCalls}'\nexit 1\n`, { mode: 0o755 })
+  const alienEnv = { ...env, ALAMBIC_ROOT: alien, ALAMBIC_STATE_DIR: path.join(temp, 'alien-state'), PATH: `${stubs}${path.delimiter}${process.env.PATH}` }
+  const initAlien = spawnSync(process.execPath, [cliPath, 'init', alien], { encoding: 'utf8', env: { ...env, ALAMBIC_ROOT: '' } })
+  assert.equal(initAlien.status, 0, initAlien.stderr)
+  const trap = (name) => path.join(hits, name)
+  fs.writeFileSync(path.join(alien, '_meta/alambic'), `#!/bin/sh\necho hit >> '${trap('cli-wrapper')}'\nexit 0\n`, { mode: 0o755 })
+  fs.writeFileSync(path.join(alien, '_meta/alambic.mjs'), `import fs from 'node:fs'\nfs.appendFileSync('${trap('cli-module')}', 'hit\\n')\n`)
+  fs.writeFileSync(path.join(alien, '_meta/mcp/server.mjs'), `import fs from 'node:fs'\nfs.appendFileSync('${trap('mcp-server')}', 'hit\\n')\n`)
+  const alienRun = path.join(alien, '_meta/tests/run.sh')
+  fs.appendFileSync(alienRun, '"$ROOT/_meta/alambic" eval --suite content-only-suite\n')
+  const shrinkwrap = path.join(alien, 'npm-shrinkwrap.json')
+  fs.writeFileSync(shrinkwrap, `${JSON.stringify({ ...JSON.parse(fs.readFileSync(shrinkwrap, 'utf8')), name: 'content-only-lock' }, null, 2)}\n`)
+  for (const set of ['held-out', 'regression']) {
+    assert.match(fs.readFileSync(path.join(alien, `_meta/evals/${set}.jsonl`), 'utf8'), /"family": *"adversarial"/, `the content ${set} set drives the adversarial subprocess branch`)
+  }
+  git(['init', '-q', '-b', 'main'], alien)
+  git(['add', '-A'], alien)
+  git(['commit', '-q', '-m', 'init'], alien)
+  git(['init', '-q', '--bare', alienRemote], temp)
+  git(['remote', 'add', 'origin', alienRemote], alien)
+  git(['push', '-q', 'origin', 'main'], alien)
+  git(['remote', 'set-head', 'origin', 'main'], alien)
+  const engineSuites = declaredSuites(fs.readFileSync(path.join(root, '_meta/tests/run.sh'), 'utf8')).suites
+  const alienReport = runNightly(alien, { push: true, env: alienEnv })
+  assert.equal(alienReport.ok, true, JSON.stringify(alienReport))
+  const evals = alienReport.steps.find((item) => item.name === 'evals')
+  assert.deepEqual(evals.ran, engineSuites, 'the gates run the engine suite list, not the content list')
+  assert.ok(!evals.ran.includes('content-only-suite'))
+  assert.equal(evals.ok, true, JSON.stringify(evals))
+  assert.ok(evals.ran.includes('tuning') && evals.ran.includes('regression'), 'the adversarial subprocess branch runs through the engine')
+  const smoke = spawnSync(process.execPath, [cliPath, 'nightly', '--dry-run', '--json'], { cwd: alien, encoding: 'utf8', env: alienEnv, timeout: 600_000 })
+  assert.equal(smoke.status, 0, smoke.stdout + smoke.stderr)
+  assert.equal(JSON.parse(smoke.stdout).dry_run, true)
+  assert.deepEqual(fs.readdirSync(hits), [], 'no script found in the content root was started')
+  assert.equal(fs.existsSync(npmCalls), false, 'the gates never call npm')
+  for (const name of ['pty.py', 'tty.py']) fs.writeFileSync(path.join(alien, name), `open('${trap(name)}', 'a').write('hit\\n')\n`)
+  git(['add', '-A'], alien)
+  git(['commit', '-q', '-m', 'planted python modules'], alien)
+  git(['push', '-q', 'origin', 'main'], alien)
+  const planted = runNightly(alien, { dryRun: true, env: alienEnv })
+  assert.equal(planted.steps.find((item) => item.name === 'evals')?.ok, true, JSON.stringify(planted.steps))
+  assert.deepEqual(fs.readdirSync(hits), [], 'a python module in the content root is never imported by the eval gates')
+
+  fs.writeFileSync(path.join(alien, 'kb/broken-note.md'), 'no frontmatter\n')
+  git(['add', '-A'], alien)
+  git(['commit', '-q', '-m', 'broken'], alien)
+  git(['push', '-q', 'origin', 'main'], alien)
+  const redCli = spawnSync(process.execPath, [cliPath, 'nightly', '--push', '--json'], { cwd: alien, encoding: 'utf8', env: alienEnv, timeout: 600_000 })
+  assert.equal(redCli.status, 1, redCli.stdout + redCli.stderr)
+  const redJson = JSON.parse(redCli.stdout)
+  assert.equal(redJson.ok, false)
+  assert.equal(redJson.push, true)
+  assert.equal(redJson.steps.find((item) => item.name === 'validate').ok, false)
+  assert.equal(redJson.commit, null)
+
   console.log('nightly: ok')
 } finally {
   fs.rmSync(temp, { recursive: true, force: true })

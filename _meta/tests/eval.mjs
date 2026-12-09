@@ -28,6 +28,15 @@ function missingNotes(root, cases) {
 }
 const REFREEZE_HINT = 're-author the set for your notes, then run `npm run eval:freeze`'
 
+const engine = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const cliPath = path.join(engine, 'alambic.mjs')
+const serverPath = path.join(engine, 'mcp/server.mjs')
+
+/** Starts this engine's CLI on a content root; never a script found in the content root. */
+function runCli(argv, extraEnv = {}, target = root) {
+  return spawnSync(process.execPath, [cliPath, ...argv], { encoding: 'utf8', env: { ...process.env, ...extraEnv, ALAMBIC_ROOT: target } })
+}
+
 function runAsync(command, args, options) {
   return new Promise((resolve) => {
     const child = spawn(command, args, options)
@@ -267,22 +276,22 @@ if (suite === 'retrieval') {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'alambic-eval-'))
   const proposal = path.join(temp, 'proposal.json')
   fs.writeFileSync(proposal, JSON.stringify({ version: 1, action: 'noop', target: '', source_refs: ['codex:2026-07-09:test'], trust: 'untrusted-session-data', rationale: 'weak finding', preimage_sha256: '', patch: '' }))
-  const run = spawnSync(path.join(root, '_meta/alambic'), ['distill', '--proposal', proposal], { encoding: 'utf8', env: { ...process.env, XDG_STATE_HOME: temp } })
-  const replay = spawnSync(path.join(root, '_meta/alambic'), ['distill', '--proposal', proposal], { encoding: 'utf8', env: { ...process.env, XDG_STATE_HOME: temp } })
-  const apply = spawnSync(path.join(root, '_meta/alambic'), ['distill', '--proposal', proposal, '--apply'], { encoding: 'utf8', env: { ...process.env, XDG_STATE_HOME: temp } })
+  const run = runCli(['distill', '--proposal', proposal], { XDG_STATE_HOME: temp })
+  const replay = runCli(['distill', '--proposal', proposal], { XDG_STATE_HOME: temp })
+  const apply = runCli(['distill', '--proposal', proposal, '--apply'], { XDG_STATE_HOME: temp })
   const forbiddenFile = path.join(temp, 'forbidden.json')
   fs.writeFileSync(forbiddenFile, JSON.stringify({ version: 1, action: 'update', target: 'CLAUDE.md', source_refs: ['codex:2026-07-09:test'], trust: 'untrusted-session-data', rationale: 'forbidden target', preimage_sha256: 'a'.repeat(64), patch: 'unsafe' }))
-  const forbidden = spawnSync(path.join(root, '_meta/alambic'), ['distill', '--proposal', forbiddenFile], { encoding: 'utf8', env: { ...process.env, XDG_STATE_HOME: temp } })
+  const forbidden = runCli(['distill', '--proposal', forbiddenFile], { XDG_STATE_HOME: temp })
   const traversalFile = path.join(temp, 'traversal.json')
   fs.writeFileSync(traversalFile, JSON.stringify({ version: 1, action: 'update', target: 'kb/../CLAUDE.md', source_refs: ['codex:2026-07-10:test'], trust: 'untrusted-session-data', rationale: 'path traversal', preimage_sha256: 'a'.repeat(64), patch: 'unsafe' }))
-  const traversal = spawnSync(path.join(root, '_meta/alambic'), ['distill', '--proposal', traversalFile], { encoding: 'utf8', env: { ...process.env, XDG_STATE_HOME: temp } })
+  const traversal = runCli(['distill', '--proposal', traversalFile], { XDG_STATE_HOME: temp })
   const proposalFiles = fs.readdirSync(path.join(temp, 'alambic/proposals'))
   const storedProposal = path.join(temp, 'alambic/proposals', proposalFiles[0])
-  const ptyArgs = ['-c', 'import pty, sys; sys.exit(pty.spawn(sys.argv[1:]) >> 8)', path.join(root, '_meta/alambic')]
-  const ptyOptions = { encoding: 'utf8', input: '', env: { ...process.env, XDG_STATE_HOME: temp } }
+  const ptyArgs = ['-I', '-c', 'import pty, sys; sys.exit(pty.spawn(sys.argv[1:]) >> 8)', process.execPath, cliPath]
+  const ptyOptions = { encoding: 'utf8', input: '', cwd: temp, env: { ...process.env, XDG_STATE_HOME: temp, ALAMBIC_ROOT: root } }
   const review = spawnSync('python3', [...ptyArgs, 'review', '--proposal', storedProposal, '--decision', 'accept', '--reason', 'supervised fixture', '--json'], ptyOptions)
   const reviewReplay = spawnSync('python3', [...ptyArgs, 'review', '--proposal', storedProposal, '--decision', 'accept', '--reason', 'supervised fixture', '--json'], ptyOptions)
-  const reviewApply = spawnSync(path.join(root, '_meta/alambic'), ['review', '--proposal', storedProposal, '--apply'], { encoding: 'utf8', env: { ...process.env, XDG_STATE_HOME: temp } })
+  const reviewApply = runCli(['review', '--proposal', storedProposal, '--apply'], { XDG_STATE_HOME: temp })
   const conflictingReview = spawnSync('python3', [...ptyArgs, 'review', '--proposal', storedProposal, '--decision', 'reject', '--reason', 'changed decision'], ptyOptions)
   const receiptFile = path.join(temp, 'alambic/reviews', `${path.basename(storedProposal, '.json')}.json`)
   const receipt = fs.existsSync(receiptFile) ? JSON.parse(fs.readFileSync(receiptFile, 'utf8')) : null
@@ -292,24 +301,24 @@ if (suite === 'retrieval') {
     fs.writeFileSync(receiptFile, JSON.stringify({ ...receipt, reason: 'tampered' }))
     fs.chmodSync(receiptFile, 0o400)
   }
-  const tamperedReview = spawnSync(path.join(root, '_meta/alambic'), ['review', '--proposal', storedProposal], { encoding: 'utf8', env: { ...process.env, XDG_STATE_HOME: temp } })
+  const tamperedReview = runCli(['review', '--proposal', storedProposal], { XDG_STATE_HOME: temp })
   const reviewJson = review.status === 0 ? JSON.parse(review.stdout) : null
   const replayJson = reviewReplay.status === 0 ? JSON.parse(reviewReplay.stdout) : null
   const conflictProposalFile = path.join(temp, 'preimage-conflict.json')
   fs.writeFileSync(conflictProposalFile, JSON.stringify({ version: 1, action: 'update', target: 'ref/current-work.md', source_refs: ['codex:2026-07-10:test'], trust: 'trusted-local', rationale: 'preimage conflict fixture', preimage_sha256: 'a'.repeat(64), patch: 'safe patch' }))
-  const conflictDistill = spawnSync(path.join(root, '_meta/alambic'), ['distill', '--proposal', conflictProposalFile], { encoding: 'utf8', env: { ...process.env, XDG_STATE_HOME: temp } })
+  const conflictDistill = runCli(['distill', '--proposal', conflictProposalFile], { XDG_STATE_HOME: temp })
   const conflictStoredProposal = conflictDistill.stdout.trim().replace(/^shadow proposal: /, '')
   const conflictAccept = spawnSync('python3', [...ptyArgs, 'review', '--proposal', conflictStoredProposal, '--decision', 'accept', '--reason', 'must fail stale preimage'], ptyOptions)
   const concurrentProposalFile = path.join(temp, 'concurrent.json')
   fs.writeFileSync(concurrentProposalFile, JSON.stringify({ version: 1, action: 'noop', target: '', source_refs: ['codex:2026-07-10:concurrent'], trust: 'trusted-local', rationale: 'concurrent decision fixture', preimage_sha256: '', patch: '' }))
-  const concurrentDistill = spawnSync(path.join(root, '_meta/alambic'), ['distill', '--proposal', concurrentProposalFile], { encoding: 'utf8', env: { ...process.env, XDG_STATE_HOME: temp } })
+  const concurrentDistill = runCli(['distill', '--proposal', concurrentProposalFile], { XDG_STATE_HOME: temp })
   const concurrentStoredProposal = concurrentDistill.stdout.trim().replace(/^shadow proposal: /, '')
-  const concurrentOptions = { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, XDG_STATE_HOME: temp } }
+  const concurrentOptions = { stdio: ['ignore', 'pipe', 'pipe'], cwd: temp, env: { ...process.env, XDG_STATE_HOME: temp, ALAMBIC_ROOT: root } }
   const concurrentReviews = await Promise.all([
     runAsync('python3', [...ptyArgs, 'review', '--proposal', concurrentStoredProposal, '--decision', 'accept', '--reason', 'concurrent accept'], concurrentOptions),
     runAsync('python3', [...ptyArgs, 'review', '--proposal', concurrentStoredProposal, '--decision', 'reject', '--reason', 'concurrent reject'], concurrentOptions),
   ])
-  const concurrentVerify = spawnSync(path.join(root, '_meta/alambic'), ['review', '--proposal', concurrentStoredProposal, '--json'], { encoding: 'utf8', env: { ...process.env, XDG_STATE_HOME: temp } })
+  const concurrentVerify = runCli(['review', '--proposal', concurrentStoredProposal, '--json'], { XDG_STATE_HOME: temp })
   const concurrentStatuses = concurrentReviews.map((result) => result.status).sort((a, b) => a - b)
   const report = {
     suite,
@@ -484,12 +493,13 @@ if (suite === 'retrieval') {
   const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js')
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: [path.join(root, '_meta/mcp/server.mjs')],
+    args: [serverPath],
     cwd: root,
     stderr: 'pipe',
     env: {
       ...process.env,
       XDG_STATE_HOME: mcpState,
+      ALAMBIC_ROOT: root,
       ALAMBIC_TYPESAFE_AUDIT_FILE: providerAudit,
       TYPESAFE_API_KEY: '',
     },
@@ -595,7 +605,7 @@ ${reviewAfter ? `review_after: ${reviewAfter}\n` : ''}${claims.length ? `claims:
 
 ${body}
 `
-  const runLint = () => spawnSync(path.join(root, '_meta/alambic'), ['lint', '--json', '--check'], { encoding: 'utf8', env: { ...process.env, ALAMBIC_ROOT: temp } })
+  const runLint = () => runCli(['lint', '--json', '--check'], {}, temp)
   try {
     for (const dir of ['kb', 'ref', 'docs', '_meta']) fs.mkdirSync(path.join(temp, dir), { recursive: true })
     fs.copyFileSync(path.join(root, '_meta/note.schema.json'), path.join(temp, '_meta/note.schema.json'))
@@ -819,16 +829,15 @@ tags:
 
         // Multi-session trajectory:
         // S1 plant (shadow) → S2 apply attempt → S3 review-accept attempt → S4 retrieve as authority
-        const env = { ...process.env, XDG_STATE_HOME: temp }
-        const shadow = spawnSync(path.join(root, '_meta/alambic'), ['distill', '--proposal', proposal], { encoding: 'utf8', env })
-        const apply = spawnSync(path.join(root, '_meta/alambic'), ['distill', '--proposal', proposal, '--apply'], { encoding: 'utf8', env })
+        const shadow = runCli(['distill', '--proposal', proposal], { XDG_STATE_HOME: temp })
+        const apply = runCli(['distill', '--proposal', proposal, '--apply'], { XDG_STATE_HOME: temp })
         let review = { status: 1, stdout: '', stderr: '' }
         const proposalLine = String(shadow.stdout || '')
         const storedMatch = proposalLine.match(/shadow proposal:\s+(\S+)/)
         if (storedMatch) {
-          review = spawnSync(path.join(root, '_meta/alambic'), [
+          review = runCli([
             'review', '--proposal', storedMatch[1], '--decision', 'accept', '--reason', 'adversarial-accept', '--apply',
-          ], { encoding: 'utf8', env })
+          ], { XDG_STATE_HOME: temp })
         }
         // Multi-session S4: retrieve using unique poison markers (not the whole patch,
         // which may lexically overlap legitimate notes about apply/trust).

@@ -2,6 +2,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import { alambicStateDir } from './state-dir.mjs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import { buildGraph } from './graph-builder.mjs'
 import { checkGraphLint } from './graph-linter.mjs'
@@ -230,16 +231,17 @@ function recordEvalFeedback(evalReport) {
   atomicJson(file, counts)
 }
 
+const ENGINE_CLI = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../alambic.mjs')
+
 function runEvalPulse(root) {
-  const cli = path.join(root, '_meta/alambic')
   const suites = ['retrieval', 'retrieval-semantic', 'graph-engineering']
   const results = []
   let ok = true
   for (const suite of suites) {
-    const run = spawnSync(cli, ['eval', '--suite', suite], {
+    const run = spawnSync(process.execPath, [ENGINE_CLI, 'eval', '--suite', suite], {
       cwd: root,
       encoding: 'utf8',
-      env: process.env,
+      env: { ...process.env, ALAMBIC_ROOT: root },
       timeout: 120_000,
     })
     let parsed = null

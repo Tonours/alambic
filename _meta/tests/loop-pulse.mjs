@@ -138,6 +138,12 @@ let malformedReport = null
 try { malformedReport = JSON.parse(malformed.stdout) } catch { malformedReport = null }
 assert(malformedReport?.living_loop?.agent_feedback_total === 0, `a malformed agent-counts.json must read as zeros in status --json: ${malformed.stderr.trim()}`)
 
+const pulseTrap = path.join(path.dirname(vaultCopy), 'pulse-trap')
+fs.writeFileSync(path.join(vaultCopy, '_meta/alambic'), `#!/bin/sh\necho hit >> '${pulseTrap}'\nexit 0\n`, { mode: 0o755 })
+const evalPulse = runLivingLoopPulse(vaultCopy, { seedProposals: false, runEvals: true, writeInbox: false, writePulseFile: false })
+assert(!fs.existsSync(pulseTrap), 'the eval pulse never starts a script found in the content root')
+assert(evalPulse.eval?.ok === true, `the eval pulse runs the engine suites: ${JSON.stringify(evalPulse.eval)}`)
+
 assert(liveSnapshot() === liveBefore, 'the pulse test must not write into the live vault (docs/inbox/ai, _meta/loop-pulse.latest.json)')
 fs.rmSync(path.dirname(vaultCopy), { recursive: true, force: true })
 

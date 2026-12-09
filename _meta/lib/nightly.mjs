@@ -283,19 +283,19 @@ export function nightlyCommit(root, { push, preflight, env, expectedTree = null,
   return { ok: true, commit, files, pushed: true }
 }
 
-export function runNightly(root, { push = false, dryRun = false, env: baseEnv = process.env, distiller = null } = {}) {
+export function runNightly(root, { push = false, dryRun = false, env: baseEnv = process.env, distiller = null, suites = null } = {}) {
   if (stateInsideVault(root)) return { ok: false, dry_run: dryRun, push, steps: [], reason: 'preflight: alambic state dir is inside the vault' }
   const journalDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alambic-journal-'))
   const journal = path.join(journalDir, 'writes.jsonl')
   const env = { ...baseEnv, ALAMBIC_WRITE_JOURNAL: journal }
   try {
-    return nightlyLocked(root, { push, dryRun, env, distiller, journal })
+    return nightlyLocked(root, { push, dryRun, env, distiller, journal, suites })
   } finally {
     fs.rmSync(journalDir, { recursive: true, force: true })
   }
 }
 
-function nightlyLocked(root, { push, dryRun, env, distiller, journal }) {
+function nightlyLocked(root, { push, dryRun, env, distiller, journal, suites }) {
   const locked = withHarvestLock(null, () => {
     const report = { ok: false, dry_run: dryRun, push, steps: [] }
     const preflight = nightlyPreflight(root, { push: push && !dryRun, commit: !dryRun, env })
@@ -306,25 +306,38 @@ function nightlyLocked(root, { push, dryRun, env, distiller, journal }) {
     const kept = displacedEdits(displaced)
     if (kept.length) return { ...report, reason: 'preflight: concurrent edits preserved by an earlier run, resolve and delete them', paths: kept.slice(0, 20) }
     if (preflight.resumed && !seedJournal(root, env, journal, preflight.head, preflight.resumed)) return { ...report, reason: 'preflight: git diff failed' }
-    return runSteps(root, { push, dryRun, env, distiller, journal, report, preflight })
+    return runSteps(root, { push, dryRun, env, distiller, journal, report, preflight, suites })
   })
   return locked.locked ? { ok: false, locked: true, reason: 'another harvest or nightly run holds the lock' } : locked
 }
 
-function evalGate(root, env, vault) {
-  const modules = path.join(vault, 'node_modules')
-  if (root !== vault && fs.existsSync(modules)) fs.symlinkSync(modules, path.join(root, 'node_modules'))
-  let listed
-  try { listed = fs.readFileSync(path.join(root, '_meta/tests/run.sh'), 'utf8') } catch { return { name: 'evals', ok: false, suites: 0, error: 'cannot read _meta/tests/run.sh' } }
+/**
+ * Reads the eval suite names an engine declares in its own tests/run.sh text.
+ * Comment lines are skipped. Anything it cannot read exactly is an error, so a gate never runs a partial list.
+ */
+export function declaredSuites(text) {
+  const listed = text.split('\n').filter((line) => !line.trimStart().startsWith('#')).join('\n')
   const declared = listed.match(/--suite\b/g)?.length || 0
   const parsed = [...listed.matchAll(/\beval --suite (["']?)([\w-]+)\1(?=[\s;&|)]|$)/g)].map((match) => match[2])
-  if (!declared || parsed.length !== declared) return { name: 'evals', ok: false, suites: 0, error: declared ? 'unparsed eval suite declarations in _meta/tests/run.sh' : 'no eval suites declared in _meta/tests/run.sh' }
-  const suites = [...new Set(parsed)]
+  if (!declared || parsed.length !== declared) return { error: declared ? 'unparsed eval suite declarations in tests/run.sh' : 'no eval suites declared in tests/run.sh' }
+  return { suites: [...new Set(parsed)] }
+}
+
+function evalGate(root, env, suiteNames) {
+  let suites = suiteNames
+  if (suites && !(Array.isArray(suites) && suites.length && suites.every((name) => typeof name === 'string' && name))) return { name: 'evals', ok: false, suites: 0, error: 'the suite list must be a non-empty array of suite names' }
+  if (!suites) {
+    let listed
+    try { listed = fs.readFileSync(path.join(ENGINE, 'tests/run.sh'), 'utf8') } catch { return { name: 'evals', ok: false, suites: 0, error: 'cannot read the engine tests/run.sh' } }
+    const declared = declaredSuites(listed)
+    if (declared.error) return { name: 'evals', ok: false, suites: 0, error: declared.error }
+    suites = declared.suites
+  }
   const state = fs.mkdtempSync(path.join(os.tmpdir(), 'alambic-evals-'))
   const isolated = Object.fromEntries(Object.entries(env).filter(([key]) => key !== 'TYPESAFE_API_KEY' && !key.startsWith('ALAMBIC_')))
   try {
     const failed = suites.filter((suite) => !cliStep(root, `eval ${suite}`, ['eval', '--suite', suite], { ...isolated, XDG_STATE_HOME: state }).ok)
-    return { name: 'evals', ok: !failed.length, suites: suites.length, ...(failed.length ? { error: `failed suites: ${failed.join(', ')}` } : {}) }
+    return { name: 'evals', ok: !failed.length, suites: suites.length, ran: suites, ...(failed.length ? { error: `failed suites: ${failed.join(', ')}` } : {}) }
   } finally {
     fs.rmSync(state, { recursive: true, force: true })
   }
@@ -337,7 +350,7 @@ function leakPatterns(root, env) {
   return { ok: false }
 }
 
-function runSteps(root, { push, dryRun, env, distiller, journal, report, preflight }) {
+function runSteps(root, { push, dryRun, env, distiller, journal, report, preflight, suites }) {
   const patterns = leakPatterns(root, env)
   if (!patterns.ok) return { ...report, reason: 'the leak pattern file is configured or present but is not a readable file', commit: null, pushed: false }
   const scan = harvestScan(root, { dryRun, env })
@@ -356,7 +369,7 @@ function runSteps(root, { push, dryRun, env, distiller, journal, report, preflig
     cliStep(gateRoot, 'validate', ['validate', '--mode', 'strict'], gateEnv),
     cliStep(gateRoot, 'lint', ['lint', '--check'], gateEnv),
     step(gateRoot, 'leak-scan', '/bin/bash', [path.join(ENGINE, 'tests/leak-scan.sh'), gateRoot], gateEnv),
-    evalGate(gateRoot, gateEnv, root),
+    evalGate(gateRoot, gateEnv, suites),
   ]
   const checked = snapshot ? withExport(root, env, snapshot.tree, gates) : gates(root)
   if (!checked) return { ...report, reason: 'could not export the snapshot for the gates', commit: null, pushed: false }
