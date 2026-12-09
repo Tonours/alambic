@@ -36,6 +36,47 @@ const ROOT = process.env.ALAMBIC_ROOT ? path.resolve(process.env.ALAMBIC_ROOT) :
 const args = process.argv.slice(2)
 const command = args.shift() || 'help'
 const RETRIEVAL_COMMANDS = new Set(['query', 'context', 'read', 'health', 'routing-catalog', 'route', 'session'])
+const COMMAND_GROUPS = [
+  ['Setup and health', [
+    ['init', 'scaffold a new vault from this engine'],
+    ['setup', 'wire agents, hooks and the shim for this vault'],
+    ['doctor', 'check install, hooks and inbox hygiene'],
+    ['status', 'show vault and state summary'],
+    ['health', 'show retrieval backend health'],
+    ['validate', 'validate notes against the schema'],
+    ['lint', 'report knowledge hygiene candidates'],
+    ['sources', 'check that note sources resolve'],
+    ['manifest', 'list notes with status and hash'],
+    ['state', 'initialise the local state directory'],
+    ['help', 'show this command list'],
+  ]],
+  ['Query', [
+    ['session', 'bounded, cited context for a task'],
+    ['context', 'bounded, cited context for a question'],
+    ['query', 'search notes'],
+    ['read', 'read a note by path'],
+    ['route', 'route a question to the relevant notes'],
+    ['routing-catalog', 'print the routing vocabulary'],
+    ['graph', 'build the note graph'],
+    ['graph-lint', 'report graph gaps and conflicts'],
+    ['attention', 'build attention digests'],
+    ['loop', 'loop pulse and prompt hooks'],
+  ]],
+  ['Capture and review', [
+    ['capture', 'stage a candidate note from an agent surface'],
+    ['harvest', 'scan agent sessions and distill drafts'],
+    ['distill', 'validate a distilled proposal'],
+    ['review', 'plan or decide on a draft or proposal'],
+    ['feedback', 'record retrieval feedback counts'],
+  ]],
+  ['Maintenance', [
+    ['nightly', 'heal, promote and run every gate'],
+    ['sidekick', 'run structural and freeform maintenance'],
+    ['enrich', 'suggest metadata enrichment'],
+    ['eval', 'run an eval suite'],
+    ['refresh', 'status, query and staging helpers'],
+  ]],
+]
 const PROPOSAL_FIELDS = ['version', 'action', 'target', 'source_refs', 'trust', 'rationale', 'preimage_sha256', 'patch']
 
 function has(flag) { const i = args.indexOf(flag); if (i >= 0) { args.splice(i, 1); return true } return false }
@@ -138,6 +179,17 @@ function initVault(dest, { force = false } = {}) {
   return target
 }
 
+function firstSteps() {
+  return [
+    'First steps:',
+    '  1. _meta/alambic session --json "how should we handle X?"',
+    '  2. _meta/alambic capture --input FILE --surface claude',
+    '  3. _meta/alambic review --inbox docs/inbox/manual/<draft>.md',
+    '',
+    'All commands: _meta/alambic help',
+  ].join('\n')
+}
+
 function installVault(target, setupArgs) {
   const cli = path.join(target, '_meta/alambic.mjs')
   const steps = [
@@ -155,7 +207,7 @@ function installVault(target, setupArgs) {
       return run.status || 1
     }
   }
-  output(`\nalambic init: vault ready at ${target}`)
+  output(`\nalambic init: vault ready at ${target}\n\n${firstSteps()}`)
   return 0
 }
 
@@ -221,7 +273,10 @@ function validateReceipt(receipt, expectedProposalSha256) {
 }
 
 try {
-  if (RETRIEVAL_COMMANDS.has(command) && !(command === 'session' && args.includes('--attention'))) {
+  if (command === 'help' || command === '--help' || command === '-h') {
+    const width = Math.max(...COMMAND_GROUPS.flatMap(([, entries]) => entries.map(([name]) => name.length)))
+    output(['usage: alambic <command> [options]', ...COMMAND_GROUPS.flatMap(([group, entries]) => ['', `${group}:`, ...entries.map(([name, text]) => `  ${name.padEnd(width)}  ${text}`)])].join('\n'))
+  } else if (RETRIEVAL_COMMANDS.has(command) && !(command === 'session' && args.includes('--attention'))) {
     const { runRetrievalCommand } = await import('./lib/retrieval-cli.mjs')
     await runRetrievalCommand({ root: ROOT, command, args })
   } else if (command === 'setup') {
@@ -234,7 +289,9 @@ try {
     if (!dest || (args.length && !install)) throw new Error('usage: alambic init <dir> [--force] [--install [setup options]]')
     const target = initVault(dest, { force })
     if (install) process.exitCode = installVault(target, args)
-    else output(`alambic init: ${target}\nnext: cd ${target} && npm ci && _meta/bootstrap-obsidian.sh && _meta/alambic doctor`)
+    else {
+      output(`alambic init: ${target}\nnext: cd ${target} && npm ci && _meta/bootstrap-obsidian.sh && _meta/alambic doctor\n\n${firstSteps()}`)
+    }
   } else if (command === 'attention') {
     const { runAttentionCommand } = await import('./lib/attention/index.mjs')
     await runAttentionCommand({ root: ROOT, args, output })
@@ -773,7 +830,8 @@ try {
       output(AGENT_PROMPT)
     } else throw new Error('usage: alambic refresh status|query|staged|agent-prompt')
   } else {
-    output('usage: alambic init|setup|nightly|attention|validate|graph|graph-lint|manifest|routing-catalog|route|sources|lint|doctor|query|context|read|health|status|loop|sidekick|session|enrich|eval|state|capture|harvest|distill|review|feedback|refresh')
+    process.stderr.write(`alambic: unknown command '${command}'; run 'alambic help' for the command list\n`)
+    process.exitCode = 2
   }
 } catch (error) {
   process.stderr.write(`alambic: ${error.message}\n`)

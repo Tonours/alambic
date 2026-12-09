@@ -52,6 +52,7 @@ _meta/alambic query --json "search terms"
 _meta/alambic feedback --status hit           # or miss, stale, wrong (counts only)
 _meta/alambic review --inbox <draft>          # promotion plan, changes nothing
 _meta/alambic doctor                          # install, hooks, inbox hygiene
+_meta/alambic help                            # every command, grouped
 npm test                                      # full offline suite, no key needed
 ```
 
