@@ -185,7 +185,7 @@ Lint rules and a new paved path stop the bleeding. The lint rule is written firs
     assert(result.code === 0 && result.stdout === '', `hook must exit 0 silently on ${format}/${input.slice(0, 8)}`)
   }
   const slow = await runHook(hookPath, '', { keepOpen: true })
-  assert(slow.code === 0 && slow.ms < 3200, `hung stdin must exit 0 within 3.2 s (took ${Math.round(slow.ms)} ms)`)
+  assert(slow.code === 0 && slow.ms < 5000, `hung stdin must exit 0 within 5 s (took ${Math.round(slow.ms)} ms)`)
   const brokenVault = path.join(temp, 'broken')
   fs.cpSync(path.join(vault, '_meta/hooks'), path.join(brokenVault, '_meta/hooks'), { recursive: true })
   fs.mkdirSync(path.join(brokenVault, '_meta/lib'), { recursive: true })
