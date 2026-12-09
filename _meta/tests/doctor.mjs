@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -46,6 +47,29 @@ try {
   fs.rmSync(path.join(vault, 'docs/inbox/manual/stale-capture.md'))
   const clean = JSON.parse(cli('doctor', '--json').stdout || '{}').inbox || {}
   check(clean.count === 1 && clean.older_than_14_days === 0 && clean.warnings?.length === 0, `a fresh inbox must report no warning: ${JSON.stringify(clean)}`)
+
+  check(/^engine: not locked$/m.test(text.stdout) && JSON.parse(json.stdout).engine?.locked === false, 'doctor must report an unlocked engine without a warning')
+  const engineFile = '_meta/validate-kb.sh'
+  const engineBytes = fs.readFileSync(path.join(vault, engineFile))
+  const engineMode = (fs.statSync(path.join(vault, engineFile)).mode & 0o777).toString(8).padStart(4, '0')
+  fs.writeFileSync(path.join(vault, '_meta/engine.lock.json'), JSON.stringify({
+    version: 1,
+    source: temp,
+    commit: 'a'.repeat(40),
+    files: { [engineFile]: { sha256: crypto.createHash('sha256').update(engineBytes).digest('hex'), mode: engineMode } },
+  }))
+  const locked = cli('doctor')
+  check(locked.status === 0 && /^engine: locked, 1 files$/m.test(locked.stdout) && !/engine file drifted/.test(locked.stdout), `doctor must accept a matching lock: ${locked.stdout}`)
+  fs.appendFileSync(path.join(vault, engineFile), '# local edit\n')
+  const drifted = cli('doctor', '--json')
+  const engine = JSON.parse(drifted.stdout || '{}').engine || {}
+  check(drifted.status === 0 && engine.drifted?.length === 1 && engine.drifted[0].startsWith(engineFile), `doctor --json must list the drifted file without failing: ${JSON.stringify(engine)}`)
+  const driftText = cli('doctor')
+  check(driftText.status === 0 && new RegExp(`^ {2}- warning: engine file drifted from lock: ${engineFile}`, 'm').test(driftText.stdout), `doctor text must warn on a drifted file: ${driftText.stdout}`)
+  fs.rmSync(path.join(vault, '_meta/engine.lock.json'))
+  fs.mkdirSync(path.join(vault, '_meta/engine.lock.json'))
+  const unreadable = cli('doctor')
+  check(unreadable.status === 0 && /^ {2}- warning: engine file drifted from lock: engine lock unreadable/m.test(unreadable.stdout), `doctor must warn, not crash, on an unreadable lock (exit ${unreadable.status}): ${unreadable.stdout}${unreadable.stderr}`)
 } finally {
   fs.rmSync(temp, { recursive: true, force: true })
 }

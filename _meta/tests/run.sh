@@ -39,6 +39,7 @@ node "$ROOT/_meta/tests/path-encoding.mjs" "$ROOT"
 node "$ROOT/_meta/tests/eval-gates.mjs" "$ROOT"
 node "$ROOT/_meta/tests/doctor.mjs" "$ROOT"
 node "$ROOT/_meta/tests/ab-task-unit.mjs" "$ROOT"
+"$ROOT/_meta/tests/engine-sync.sh"
 python3 "$ROOT/_meta/tests/checkbox-pty.py" "$ROOT"
 "$ROOT/_meta/alambic" eval --suite attention-ranking
 "$ROOT/_meta/alambic" eval --suite attention-compile
