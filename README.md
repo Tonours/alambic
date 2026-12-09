@@ -36,12 +36,12 @@ To hack on alambic itself:
 ```bash
 git clone <this-repo> my-brain   # keep this clone private
 cd my-brain && npm ci
-_meta/bootstrap-obsidian.sh      # optional, but doctor fails until you run it
+_meta/bootstrap-obsidian.sh      # optional; doctor only warns until you run it
 _meta/alambic doctor
 ```
 
 Obsidian is optional: open the folder as its own vault (never nested in
-another one) for a human UI over the same files. Agents use the CLI.
+another one) for a human UI over the same files; run `_meta/bootstrap-obsidian.sh` to set it up. Agents use the CLI.
 
 ## Everyday commands
 
