@@ -858,6 +858,63 @@ ${'Moraine boulders accumulate cosmogenic nuclides so exposure ages follow from 
     fs.rmSync(arrival)
     fs.rmSync(bystander)
 
+    const ownDraft = path.join(inbox, 'w-own-writes-draft.md')
+    const userNote = path.join(undoVault, 'kb/user-note.md')
+    const anchorFile = path.join(undoVault, 'kb/anchor-note.md')
+    const anchorBefore = fs.readFileSync(anchorFile, 'utf8')
+    fs.writeFileSync(ownDraft, draft('Varve lake sediment layering', 'Varve lake sediment layering records seasonal deposition in glacial lakes', 'vanished-note', 'Annual varve couplets record seasonal sediment supply in glacial lakes.'))
+    hooks.duringApply = () => {
+      fs.writeFileSync(userNote, `---\ntype: finding\nstatus: draft\nsummary: "A note a person wrote while the action applied"\nsources:\n  - "https://docs.example.org/user-note"\ncreated: 2026-10-07\nupdated: 2026-10-07\ntags:\n  - user\n---\n\n# User note\n\nWritten by someone else during the action.\n`)
+      fs.appendFileSync(anchorFile, '\nuser addition\n')
+    }
+    let own
+    try { own = await run() } finally { hooks.duringApply = null }
+    const ownAction = own.actions.find((item) => item.judgment?.path === 'docs/inbox/ai/w-own-writes-draft.md')
+    assert(ownAction?.rolled_back === true && !ownAction.restore_error, `the action is undone: ${JSON.stringify(ownAction?.error)} ${ownAction?.restore_error}`)
+    assert(!fs.existsSync(path.join(undoVault, 'kb/varve-lake-sediment-layering.md')) && fs.existsSync(ownDraft), 'the action own writes are reverted')
+    assert(fs.existsSync(userNote), 'a kb note written by someone else during the action survives the undo')
+    assert(fs.readFileSync(anchorFile, 'utf8') === `${anchorBefore}\nuser addition\n`, 'an edit to a kb note the action did not write survives the undo')
+    fs.rmSync(ownDraft)
+    fs.rmSync(userNote)
+    fs.writeFileSync(anchorFile, anchorBefore)
+
+    const indexFile = path.join(undoVault, 'kb/_index.md')
+    const indexBefore = fs.readFileSync(indexFile, 'utf8')
+    const untraced = async (name, title, summary, body, arm) => {
+      const file = path.join(inbox, `${name}.md`)
+      fs.writeFileSync(file, draft(title, summary, 'vanished-note', body))
+      const disarm = arm()
+      hooks.duringApply = disarm
+      let report
+      try { report = await run() } finally { hooks.duringApply = null; disarm() }
+      const action = report.actions.find((item) => item.judgment?.path === `docs/inbox/ai/${name}.md`)
+      return { file, action }
+    }
+
+    const journalDir = path.join(undoRoot, 'journal-dir')
+    fs.mkdirSync(journalDir)
+    const journaled = await untraced('w-journal-draft', 'Playa lake evaporite crusts', 'Playa lake evaporite crusts form where shallow brine dries on flat basins', 'Evaporite crusts precipitate as shallow playa brine dries between floods.', () => {
+      process.env.ALAMBIC_WRITE_JOURNAL = journalDir
+      return () => { delete process.env.ALAMBIC_WRITE_JOURNAL }
+    })
+    assert(journaled.action?.rolled_back === true && !journaled.action.restore_error, `a journal that cannot be written still rolls back: ${JSON.stringify(journaled.action?.error)} ${journaled.action?.restore_error}`)
+    assert(!fs.existsSync(path.join(undoVault, 'kb/playa-lake-evaporite-crusts.md')), 'the note written before the journal failed is undone')
+    assert(fs.readFileSync(indexFile, 'utf8') === indexBefore, 'the index written before the journal failed is undone')
+    fs.rmSync(journaled.file, { force: true })
+
+    const realRename = fs.renameSync
+    const backedUp = await untraced('w-backup-draft', 'Tufa tower carbonate growth', 'Tufa tower carbonate growth follows calcium rich spring water mixing with alkaline lake water', 'Carbonate towers grow where calcium rich springs meet alkaline lake water.', () => {
+      fs.renameSync = (from, to) => {
+        if (path.basename(from).startsWith('inflight-') && !path.basename(to).startsWith('inflight-')) throw new Error('backup rename failed')
+        return realRename(from, to)
+      }
+      return () => { fs.renameSync = realRename }
+    })
+    assert(backedUp.action?.rolled_back === true && !backedUp.action.restore_error, `a failed backup rename still rolls back: ${JSON.stringify(backedUp.action?.error)} ${backedUp.action?.restore_error}`)
+    assert(fs.readFileSync(indexFile, 'utf8') === indexBefore, 'the index swapped before the backup failed is undone')
+    assert(!fs.existsSync(path.join(undoVault, 'kb/tufa-tower-carbonate-growth.md')), 'the note written before the backup failed is undone')
+    fs.rmSync(backedUp.file, { force: true })
+
     const conflictDraft = path.join(inbox, 'x-conflict-draft.md')
     fs.writeFileSync(conflictDraft, draft('Peat bog carbon accumulation', 'Peat bog carbon accumulation rates depend on water table depth and temperature', 'vanished-note', 'Peat accumulates carbon where waterlogged conditions slow decay.'))
     const conflictNote = path.join(undoVault, 'kb/peat-bog-carbon-accumulation.md')

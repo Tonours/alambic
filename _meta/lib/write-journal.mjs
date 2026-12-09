@@ -10,6 +10,9 @@ export function fileSha(file) {
   try { return digest(fs.readFileSync(file)) } catch (error) { if (error.code === 'ENOENT') return null; throw error }
 }
 
+/** Collects the paths written through `writeChecked` and `moveChecked` while `sink` is a Set. */
+export const writeTrace = { sink: null }
+
 export function journalRecord(file, before, after, env = process.env) {
   if (!env.ALAMBIC_WRITE_JOURNAL) return
   fs.appendFileSync(env.ALAMBIC_WRITE_JOURNAL, `${JSON.stringify({ path: path.resolve(file), before, after })}\n`)
@@ -100,6 +103,7 @@ export function writeChecked(file, before, after, env = process.env) {
   const expected = before === null ? null : digest(before)
   const temporary = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`
   fs.writeFileSync(temporary, after, 'utf8')
+  writeTrace.sink?.add(path.resolve(file))
   try {
     if (expected === null) fs.linkSync(temporary, file)
     else if (!swapChecked(file, temporary, expected, displacedDir(file, env))) return false
@@ -126,10 +130,12 @@ export function writeAll(fd, bytes) {
 export function moveChecked(file, dests, expected, env = process.env, accept = () => true) {
   if (!expected) return null
   const dir = displacedDir(file, env)
+  writeTrace.sink?.add(path.resolve(file))
   const held = reserve(file, expected, dir)
   if (!held) return null
   for (const dest of dests) {
     let ino
+    writeTrace.sink?.add(path.resolve(dest))
     try {
       ino = createExclusive(dest, held.bytes, dir, held.mode)
     } catch (error) {
@@ -140,9 +146,13 @@ export function moveChecked(file, dests, expected, env = process.env, accept = (
     let real = dest
     try {
       real = fs.realpathSync.native(dest)
+      writeTrace.sink?.add(real)
       if (!sameInode(real, ino)) throw new Error('the archive moved during the write')
       const accepted = accept(real)
-      if (accepted) { journalRecord(file, expected, null, env); fs.renameSync(held.reserved, held.backup) }
+      if (accepted) {
+        journalRecord(file, expected, null, env)
+        fs.renameSync(held.reserved, held.backup)
+      }
       else { undoArchive([real, dest], ino, held, file, dir); return false }
     } catch (error) {
       undoArchive([real, dest], ino, held, file, dir)
