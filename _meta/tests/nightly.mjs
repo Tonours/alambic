@@ -6,6 +6,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { budgetSpent, declaredSuites, runNightly } from '../lib/nightly.mjs'
+import { redactCredentials, redactDeep } from '../lib/engine-sync.mjs'
+import { nightlyWarnings } from '../lib/loop-health.mjs'
 
 const root = path.resolve(process.argv[2] || '.')
 const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'alambic-nightly-')))
@@ -1162,6 +1164,88 @@ try {
   assert.equal(redJson.push, true)
   assert.equal(redJson.steps.find((item) => item.name === 'validate').ok, false)
   assert.equal(redJson.commit, null)
+
+  const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8', env }).stdout.trim()
+  const shimDir = path.join(temp, 'shim')
+  fs.mkdirSync(shimDir)
+  fs.writeFileSync(path.join(shimDir, 'git'), `#!/bin/sh
+url=
+last=
+for arg in "$@"; do
+  url=$last
+  last=$arg
+done
+for arg in "$@"; do
+  if [ "$arg" = clone ]; then
+    echo "fatal: unable to access '$url': Could not resolve host" >&2
+    exit 128
+  fi
+  if [ "$arg" = fetch ]; then
+    echo "fatal: unable to access '$('${realGit}' config --get remote.origin.url)': Could not resolve host" >&2
+    exit 128
+  fi
+done
+exec '${realGit}' "$@"
+`, { mode: 0o755 })
+  const shimEnv = { ...alienEnv, PATH: `${shimDir}${path.delimiter}${alienEnv.PATH}` }
+  const credentialed = [
+    ['https://user:tok3n-aaa@host.example/org/x.git', 'https://host.example/org/x.git'],
+    ['user:tok3n-bbb@host.example:org/x.git', 'host.example:org/x.git'],
+  ]
+  for (const [url, kept] of credentialed) {
+    git(['remote', 'set-url', 'origin', url], alien)
+    const leaked = spawnSync(process.execPath, [cliPath, 'nightly', '--push', '--json'], { cwd: alien, encoding: 'utf8', env: shimEnv, timeout: 600_000 })
+    assert.equal(leaked.status, 1, leaked.stdout + leaked.stderr)
+    const recordFile = path.join(alienEnv.ALAMBIC_STATE_DIR, 'harvest', 'nightly-last.json')
+    const recorded = fs.readFileSync(recordFile, 'utf8')
+    const reported = JSON.stringify(JSON.parse(leaked.stdout))
+    for (const text of [recorded, reported, leaked.stdout]) {
+      assert.ok(!/tok3n/.test(text), `credentials leaked: ${text}`)
+      assert.ok(text.includes(kept), `host and path survive: ${text}`)
+    }
+    assert.match(JSON.parse(recorded).reason, /git fetch failed/)
+  }
+
+  assert.equal(redactCredentials('url https://user:p@ss@host.example/x end'), 'url https://host.example/x end', 'an @ inside the password is redacted whole')
+  assert.equal(redactCredentials("fatal: 'https://user:p/ss@host.example/x'"), "fatal: 'https://host.example/x'", 'a slash inside the password is redacted whole')
+  assert.equal(redactCredentials('https://host.example/a/b'), 'https://host.example/a/b')
+  assert.equal(redactCredentials('git@github.com:o/x'), 'git@github.com:o/x')
+  assert.equal(redactCredentials('user@host'), 'user@host')
+  assert.equal(redactCredentials('clone user:tok3n@host.example:org/x.git failed'), 'clone host.example:org/x.git failed')
+  const deep = redactDeep({ steps: [{ error: 'pull https://user:tok3n-fff@host.example/x failed', status: 1, ok: false }], settled_previous: { error: 'user:tok3n-ggg@host.example:org/x.git' }, n: null })
+  assert.ok(!/tok3n/.test(JSON.stringify(deep)), JSON.stringify(deep))
+  assert.deepEqual(deep.steps[0].status, 1)
+  assert.equal(redactCredentials('x https://a@b@host.example/p y'), 'x https://host.example/p y', 'the no-colon form strips to the last @')
+  const budget = [['a:// x250k', 'a://'.repeat(250000)], ['x x1e6', 'x'.repeat(1e6)], ['https://u: + a x200k', `https://u:${'a'.repeat(200000)}`], ['a://a: x50k', 'a://a:'.repeat(50000)], ['a:// x16k then @', `${'a://'.repeat(16000)}@`], ['a@ x250k', 'a:b@'.repeat(250000)]]
+  for (const [label, text] of budget) {
+    const began = process.hrtime.bigint()
+    redactCredentials(text)
+    const ms = Number(process.hrtime.bigint() - began) / 1e6
+    assert.ok(ms < 200, `redactCredentials on ${label} took ${ms} ms`)
+  }
+  const capped = redactCredentials(`https://user:tok3n-iii@host.example/x ${'y '.repeat(40000)}tail`)
+  assert.ok(!/tok3n/.test(capped) && capped.endsWith('tail') && capped.length < 70000, 'a long string keeps only its tail')
+  fs.mkdirSync(path.join(state, 'harvest'), { recursive: true })
+  fs.writeFileSync(path.join(state, 'harvest', 'nightly-last.json'), JSON.stringify({ version: 1, started_at: '2020-01-01T00:00:00.000Z', result: 'red', reason: 'fetch https://user:tok3n-jjj@host.example/org/x.git failed', commit: null, pushed: false, last_success_at: null }))
+  const pulseJson = spawnSync(process.execPath, [cliPath, 'status', '--json'], { cwd: vault, encoding: 'utf8', env })
+  assert.ok(pulseJson.stdout.includes('"last"') && !/tok3n/.test(pulseJson.stdout + pulseJson.stderr), `status --json leaks an old record: ${pulseJson.stdout}`)
+  fs.rmSync(path.join(state, 'harvest', 'nightly-last.json'))
+  const seam = runNightly(alien, { dryRun: true, env: alienEnv, suites: ['https://user:tok3n-kkk@host.example/x'] })
+  assert.ok(!/tok3n/.test(JSON.stringify(seam)) && JSON.stringify(seam).includes('host.example'), `a suite name reaches the report unredacted: ${JSON.stringify(seam.steps.at(-1))}`)
+  const longFetch = redactCredentials(`${'x'.repeat(280)} https://user:tok3n-ccc@host.example/org/x.git`)
+  assert.ok(!/tok3n/.test(longFetch), 'redaction runs on the whole text')
+  assert.ok(!/tok3n/.test(nightlyWarnings({ result: 'red', reason: 'fetch https://user:tok3n-ddd@host.example/x failed', started_at: 'now', last_success_at: new Date().toISOString() }).join('\n')), 'an old record reason is redacted when read')
+
+  fs.rmSync(path.join(alienEnv.ALAMBIC_STATE_DIR, 'harvest', 'nightly-last.json'), { force: true })
+  const alienPending = path.join(alienEnv.ALAMBIC_STATE_DIR, 'harvest', `nightly-clone-pending-${crypto.createHash('sha256').update(fs.realpathSync(alien)).digest('hex').slice(0, 12)}.json`)
+  fs.mkdirSync(path.dirname(alienPending), { recursive: true })
+  fs.writeFileSync(alienPending, JSON.stringify({ root: fs.realpathSync(alien), commit: 'a'.repeat(40), spent: 0, drafts: [] }))
+  git(['remote', 'set-url', 'origin', 'https://user:tok3n-eee@host.example/org/x.git'], alien)
+  const pendingRun = spawnSync(process.execPath, [cliPath, 'nightly', '--push', '--clone', '--json'], { cwd: alien, encoding: 'utf8', env: shimEnv, timeout: 600_000 })
+  assert.ok(pendingRun.stdout.includes('settled_previous'), pendingRun.stdout + pendingRun.stderr)
+  assert.ok(!/tok3n/.test(pendingRun.stdout + pendingRun.stderr), `a settled_previous error leaks: ${pendingRun.stdout}`)
+  assert.ok(pendingRun.stdout.includes('https://host.example/org/x.git'), pendingRun.stdout)
+  fs.rmSync(alienPending, { force: true })
 
   console.log('nightly: ok')
 } finally {
