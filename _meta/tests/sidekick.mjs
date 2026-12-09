@@ -1179,6 +1179,22 @@ try {
 
   {
     const vault = makeExpiryVault()
+    for (const side of ['north', 'south', 'east']) fs.writeFileSync(path.join(vault, `kb/${side}-pair.md`), `---\ntype: finding\nstatus: verified\nsummary: "The ${side} pair fixture note for the seeding tests"\nsources:\n  - "https://docs.example.org/${side}-pair"\ncreated: 2026-09-01\nupdated: 2026-09-01\ntags:\n  - pairing\n  - sharing\n  - tokens\n---\n\n# ${side} pair\n\n${`The ${side} pair note shares three tags with its siblings and no link. `.repeat(4).trim()}\n`)
+    fs.appendFileSync(path.join(vault, 'kb/_index.md'), '- [[north-pair]]\n- [[south-pair]]\n- [[east-pair]]\n')
+    writeBudget(3)
+    hooks.afterApply = () => {
+      fs.writeFileSync(path.join(vault, 'kb/stray-red.md'), 'no frontmatter\n')
+      for (const side of ['north', 'south', 'east']) fs.appendFileSync(path.join(vault, `kb/${side}-pair.md`), '\nconcurrent edit\n')
+    }
+    let failed
+    try { failed = await runSidekick(vault, { dryRun: false, applyStructural: true, applyFreeform: false, seedProposals: true, writePulse: true }) } finally { hooks.afterApply = null }
+    strict.equal(failed.aborted, 'restore-failed')
+    const recorded = JSON.parse(fs.readFileSync(path.join(vault, '_meta/loop-pulse.latest.json'), 'utf8'))
+    strict.deepEqual(recorded.seeded_proposals.created, [], 'an aborted run seeds no proposal')
+  }
+
+  {
+    const vault = makeExpiryVault()
     writeDraft(vault, 'broken.md', { created: isoAgo(1), raw: null, body: `${draftBody}\n\n## Related\n\n- [[vanished-note]]` })
     writeBudget(3)
     fs.mkdirSync(path.join(alambicStateDir(), 'sidekick', 'rolled-back.json'), { recursive: true })

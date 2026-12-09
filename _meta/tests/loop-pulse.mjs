@@ -95,6 +95,10 @@ assert(pulse.checklist.supervision_ready === false || pulse.living_loop.reviews 
 const feedbackDir = path.join(xdg, 'alambic/feedback')
 const readCounts = (name) => (fs.existsSync(path.join(feedbackDir, name)) ? JSON.parse(fs.readFileSync(path.join(feedbackDir, name), 'utf8')) : null)
 const quietPulse = () => runLivingLoopPulse(vaultCopy, { seedProposals: false, runEvals: false, writeInbox: false, writePulseFile: false })
+const settled = quietPulse()
+const abortedPulse = runLivingLoopPulse(vaultCopy, { seedProposals: false, runEvals: false, writeInbox: false, writePulseFile: false, aborted: 'restore-failed' })
+assert(settled.checklist.hygiene_ready === true && abortedPulse.checklist.validation_green === true, 'the control pulse is hygienic and the aborted pulse sees a green vault')
+assert(abortedPulse.aborted === 'restore-failed' && abortedPulse.checklist.hygiene_ready === false, 'an aborted run is never hygiene_ready, even on a green vault')
 for (let index = 0; index < 10; index += 1) {
   const piped = spawnSync(process.execPath, [path.join(liveRoot, '_meta/alambic.mjs'), 'feedback', '--status', 'hit'], { env: cliEnv, encoding: 'utf8' })
   assert(piped.status === 0 && /agent/.test(piped.stdout), `non-interactive feedback names the agent counter: ${piped.status} ${piped.stdout}${piped.stderr}`)

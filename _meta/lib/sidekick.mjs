@@ -626,7 +626,7 @@ export async function runSidekick(root, {
   let pulse = null
   if (writePulse) {
     pulse = runLivingLoopPulse(root, {
-      seedProposals: seedProposals && actions.some((a) => a.type === 'structural_link' && !a.applied),
+      seedProposals: seedProposals && !restoreFailure && actions.some((a) => a.type === 'structural_link' && !a.applied),
       runEvals: false,
       aborted: restoreFailure ? 'restore-failed' : null,
       writeInbox: true,
