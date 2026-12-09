@@ -7,7 +7,7 @@ import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 
 export const LOCK_FILE = '_meta/engine.lock.json'
-const EXTRA_FILES = ['package.json', 'npm-shrinkwrap.json', '.github/workflows/alambic-sidekick-daily.yml']
+const EXTRA_FILES = ['package.json', 'package-lock.json', 'npm-shrinkwrap.json', '.github/workflows/alambic-sidekick-daily.yml']
 const VAULT_DATA = [
   '_meta/enrich-ledger.json',
   '_meta/technical-attention-policy.json',

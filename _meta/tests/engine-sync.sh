@@ -38,6 +38,7 @@ printf 'upstream eval\n' >"$SRC/_meta/evals/case.json"
 printf 'upstream ledger\n' >"$SRC/_meta/enrich-ledger.json"
 printf '{"name":"x"}\n' >"$SRC/package.json"
 printf '{"lock":1}\n' >"$SRC/npm-shrinkwrap.json"
+printf '{"lock":1}\n' >"$SRC/package-lock.json"
 printf 'name: daily\n' >"$SRC/.github/workflows/alambic-sidekick-daily.yml"
 printf 'readme\n' >"$SRC/README.md"
 git -C "$SRC" init -q
@@ -60,7 +61,7 @@ expect_status 0 "first sync with flag" sync --from "$SRC" --overwrite-local
 cmp -s "$SRC/_meta/a.txt" "$VAULT/_meta/a.txt" || fail "a.txt not copied"
 [ "$(mode_of "$VAULT/_meta/sub/b.sh")" = 755 ] || fail "executable mode not copied"
 [ "$(mode_of "$VAULT/_meta/a.txt")" = 644 ] || fail "regular mode not copied"
-[ -f "$VAULT/package.json" ] && [ -f "$VAULT/npm-shrinkwrap.json" ] && [ -f "$VAULT/.github/workflows/alambic-sidekick-daily.yml" ] || fail "extra files not copied"
+[ -f "$VAULT/package.json" ] && [ -f "$VAULT/npm-shrinkwrap.json" ] && [ -f "$VAULT/package-lock.json" ] && [ -f "$VAULT/.github/workflows/alambic-sidekick-daily.yml" ] || fail "extra files not copied"
 [ "$(cat "$VAULT/_meta/evals/case.json")" = "vault eval" ] || fail "vault evals touched"
 [ "$(cat "$VAULT/_meta/enrich-ledger.json")" = "vault ledger" ] || fail "enrich ledger touched"
 [ "$(cat "$VAULT/kb/note.md")" = "my note" ] && [ "$(cat "$VAULT/README.md")" = "local readme" ] || fail "files outside the set touched"
@@ -70,7 +71,7 @@ if grep -qF -e "$TEMP" -e "$(cd "$SRC" && pwd -P)" "$VAULT/_meta/engine.lock.jso
 [ "$(lock_field 'l.files["_meta/sub/b.sh"].mode')" = 0755 ] || fail "lock mode wrong"
 [ "$(lock_field 'l.files["_meta/a.txt"].sha256.length')" = 64 ] || fail "lock sha wrong"
 [ "$(lock_field 'Object.keys(l.files).filter((f) => /evals|enrich-ledger|engine.lock/.test(f)).length')" = 0 ] || fail "vault data listed in lock"
-[ "$(lock_field 'Object.keys(l.files).length')" = 7 ] || fail "lock should list 7 files, got $(lock_field 'Object.keys(l.files).join(",")')"
+[ "$(lock_field 'Object.keys(l.files).length')" = 8 ] || fail "lock should list 8 files, got $(lock_field 'Object.keys(l.files).join(",")')"
 
 expect_status 0 "check after sync" sync --check
 expect_status 0 "check --from after sync" sync --check --from "$SRC"
