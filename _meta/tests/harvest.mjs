@@ -435,10 +435,74 @@ try {
   assert.equal(museQueued.source_ref, `muse:${museId}`)
   assert.ok(museQueued.excerpt.includes('decide the retry rule'))
   assert.equal(museScan.queued.some((item) => item.source_ref.includes('sub')), false, 'a session under subagent is not queued')
-  const refused = cli(['harvest', 'scan', '--harness', 'opencode'])
+  assert.ok(harvestLib.HARNESSES.includes('opencode'), 'opencode is a harvest harness')
+  const refused = cli(['harvest', 'scan', '--harness', 'nope'])
   assert.equal(refused.status, 2)
-  assert.match(refused.stderr, /--harness claude,codex,pi,muse/)
-  assert.doesNotMatch(refused.stderr, /opencode/)
+  assert.match(refused.stderr, /--harness claude,codex,pi,muse,opencode/)
+
+  const ocId = 'ses_harvest01'
+  const ocData = path.join(temp, 'opencode-data')
+  const ocDb = path.join(ocData, 'opencode.db')
+  const ocBin = path.join(temp, 'opencode-bin')
+  const ocLog = path.join(temp, 'sqlite-argv.log')
+  const realSqlite = spawnSync('/bin/sh', ['-c', 'command -v sqlite3'], { encoding: 'utf8' }).stdout.trim()
+  fs.mkdirSync(ocBin, { recursive: true })
+  fs.writeFileSync(path.join(ocBin, 'sqlite3'), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${ocLog}'\nexec '${realSqlite}' "$@"\n`, { mode: 0o755 })
+  const ocEnv = { ...env, OPENCODE_DATA_DIR: ocData, PATH: `${ocBin}:${env.PATH}` }
+  const ocThen = Date.now() - 60 * 60 * 1000
+  const sqlText = (value) => `'${String(value).replace(/'/g, "''")}'`
+  const ocMessage = (id, role, at) => `INSERT INTO message VALUES (${sqlText(id)}, ${sqlText(ocId)}, ${at}, ${sqlText(JSON.stringify({ role }))});`
+  const ocPart = (id, messageId, at, data) => `INSERT INTO part VALUES (${sqlText(id)}, ${sqlText(messageId)}, ${at}, ${sqlText(JSON.stringify(data))});`
+  fs.mkdirSync(ocData, { recursive: true })
+  const built = spawnSync('sqlite3', [ocDb], { encoding: 'utf8', input: [
+    'CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, time_created INTEGER, time_updated INTEGER);',
+    'CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);',
+    'CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, time_created INTEGER, data TEXT);',
+    `INSERT INTO session VALUES (${sqlText(ocId)}, '/work/repo', ${ocThen}, ${ocThen});`,
+    ocMessage('msg_1', 'user', ocThen + 1),
+    ocPart('prt_1', 'msg_1', ocThen + 1, { type: 'text', text: rich }),
+    ocMessage('msg_2', 'assistant', ocThen + 2),
+    ocPart('prt_2a', 'msg_2', ocThen + 2, { type: 'reasoning', text: 'hidden thoughts' }),
+    ocPart('prt_2b', 'msg_2', ocThen + 3, { type: 'text', text: richer }),
+    ocMessage('msg_3', 'user', ocThen + 4),
+    ocPart('prt_3', 'msg_3', ocThen + 4, { type: 'text', text: '<system-reminder>injected</system-reminder>' }),
+  ].join('\n') })
+  assert.equal(built.status, 0, built.stderr)
+  const ocTie = spawnSync('sqlite3', [ocDb], { encoding: 'utf8', input: [
+    ocMessage('msg_b', 'assistant', ocThen + 10),
+    ocPart('prt_b', 'msg_b', ocThen + 10, { type: 'text', text: 'second by id' }),
+    ocMessage('msg_a', 'user', ocThen + 10),
+    ocPart('prt_a', 'msg_a', ocThen + 10, { type: 'text', text: 'first by id' }),
+  ].join('\n') })
+  assert.equal(ocTie.status, 0, ocTie.stderr)
+  const ocBytes = fs.readFileSync(ocDb)
+  assert.deepEqual(harvestLib.opencodeDbPaths(ocEnv), [ocDb])
+  assert.deepEqual(harvestLib.listOpencodeSessions(ocEnv).map((item) => [item.id, item.cwd]), [[ocId, '/work/repo']])
+  const ocParsed = harvestLib.readOpencodeSession(ocDb, ocId, ocEnv)
+  assert.equal(ocParsed.cwd, '/work/repo')
+  assert.deepEqual(ocParsed.messages.map((message) => message.role), ['user', 'assistant', 'user', 'assistant'])
+  assert.equal(ocParsed.messages[1].text, richer, 'only text parts are kept')
+  assert.deepEqual(ocParsed.messages.slice(2).map((message) => message.text), ['first by id', 'second by id'], 'messages with the same time come back in id order')
+  const ocCalls = fs.readFileSync(ocLog, 'utf8').trim().split('\n')
+  assert.ok(ocCalls.length > 0 && ocCalls.every((call) => call.startsWith('-readonly -cmd .timeout 5000 ')), `every read opens the database read-only with a busy timeout: ${ocCalls[0]}`)
+  assert.deepEqual(fs.readdirSync(ocData).sort(), ['opencode.db'], 'reading leaves no extra file')
+  assert.ok(fs.readFileSync(ocDb).equals(ocBytes), 'reading does not modify the database')
+  const ocState = path.join(temp, 'opencode-state')
+  const ocScan = harvestLib.harvestScan(vault, { harnesses: ['opencode'], stateDir: ocState, env: ocEnv })
+  assert.equal(ocScan.scanned, 1, JSON.stringify(ocScan))
+  assert.deepEqual(ocScan.queued.map((item) => item.source_ref), [`opencode:${ocId}`])
+  const ocQueued = JSON.parse(fs.readFileSync(path.join(ocState, 'harvest/queue', ocScan.queued[0].name), 'utf8'))
+  assert.equal(ocQueued.harness, 'opencode')
+  assert.equal(ocQueued.session_id, ocId)
+  assert.equal(ocQueued.excerpt.includes('hidden thoughts'), false)
+  const ocAgain = harvestLib.harvestScan(vault, { harnesses: ['opencode'], stateDir: ocState, env: ocEnv })
+  assert.deepEqual(ocAgain.queued, [], 'an unchanged session is not queued twice')
+  assert.equal(ocAgain.skipped_unchanged, 1)
+  const ocByRef = harvestLib.harvestScan(vault, { harnesses: ['opencode'], session: `opencode:${ocId}`, stateDir: path.join(temp, 'opencode-ref-state'), env: ocEnv })
+  assert.deepEqual(ocByRef.queued.map((item) => item.source_ref), [`opencode:${ocId}`])
+  const ocMissing = harvestLib.harvestScan(vault, { harnesses: ['opencode'], session: 'opencode:ses_missing', stateDir: path.join(temp, 'opencode-missing-state'), env: ocEnv })
+  assert.equal(ocMissing.ok, false)
+  assert.equal(ocMissing.error, 'opencode session not found')
 
   assert.equal(isPortableSourceScheme('muse:abc'), true, 'muse: is a portable source scheme')
   assert.ok(scanUnsafe('/home/u/.local/share/muse/sessions/x.jsonl').includes('raw_transcript_path'), 'a muse session path is a raw transcript')

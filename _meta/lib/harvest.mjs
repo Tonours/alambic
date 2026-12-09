@@ -8,7 +8,7 @@ import { scanUnsafe } from './vault.mjs'
 import { REFUSE_BODY, sha256 } from './promotion-judge.mjs'
 import { createExclusive, displacedDir, prepareDisplaced, sameInode, vaultDir, withdraw } from './write-journal.mjs'
 
-export const HARNESSES = ['claude', 'codex', 'pi', 'muse']
+export const HARNESSES = ['claude', 'codex', 'pi', 'muse', 'opencode']
 export const HARVEST_ORIGIN = 'session-harvest'
 export const SESSION_TRUST = 'untrusted-session-data'
 export const DEFAULT_DISTILLER = 'claude -p --setting-sources "" --disable-slash-commands --tools "" --mcp-config \'{"mcpServers":{}}\' --strict-mcp-config --no-session-persistence --model sonnet'
@@ -34,6 +34,7 @@ export function sessionRoots(env = process.env) {
     codex: unique([env.CODEX_HOME && path.join(env.CODEX_HOME, 'sessions'), path.join(home(env), '.codex/sessions')]),
     pi: unique([env.PI_CODING_AGENT_DIR && path.join(env.PI_CODING_AGENT_DIR, 'sessions'), path.join(home(env), '.pi/agent/sessions')]),
     muse: unique([env.MUSE_HOME && path.join(env.MUSE_HOME, 'sessions'), path.join(dataHome, 'muse/sessions')]),
+    opencode: unique([env.OPENCODE_DATA_DIR && path.join(env.OPENCODE_DATA_DIR, 'opencode.db'), path.join(dataHome, 'opencode/opencode.db')]),
   }
 }
 
@@ -53,6 +54,7 @@ function listJsonl(dir, depth) {
 }
 
 export function listSessionFiles(harness, roots = sessionRoots()) {
+  if (harness === 'opencode') return []
   const depth = { claude: 1, codex: 3, pi: 1, muse: 4 }[harness]
   const files = [...new Set((roots[harness] || []).flatMap((dir) => listJsonl(dir, depth)))].sort()
   if (harness === 'muse') return files.filter((file) => !file.includes(`${path.sep}subagent${path.sep}`))
@@ -183,6 +185,70 @@ export function readSession(harness, file) {
     }
   }
   return { harness, id: String(id), cwd, file, messages }
+}
+
+const OPENCODE_SEP = '\u001f'
+
+function sqliteBinary(env = process.env) {
+  const found = spawnSync('/bin/sh', ['-c', 'command -v sqlite3'], { encoding: 'utf8', env })
+  const bin = String(found.stdout || '').trim().split('\n')[0]
+  return bin || 'sqlite3'
+}
+
+function sqliteRows(dbPath, sql, env = process.env) {
+  const result = spawnSync(sqliteBinary(env), ['-readonly', '-cmd', '.timeout 5000', '-separator', OPENCODE_SEP, dbPath, sql], { encoding: 'utf8', timeout: 60000, maxBuffer: 64 * 1024 * 1024, env })
+  if (result.status !== 0) throw new Error(`opencode sqlite failed: ${String(result.stderr || result.stdout || '').trim().slice(0, 200)}`)
+  return String(result.stdout || '').split('\n').filter((line) => line).map((line) => line.split(OPENCODE_SEP))
+}
+
+export function opencodeDbPaths(env = process.env) {
+  return sessionRoots(env).opencode.filter((db) => { try { return fs.statSync(db).isFile() } catch { return false } })
+}
+
+export function listOpencodeSessions(env = process.env) {
+  const sessions = []
+  for (const db of opencodeDbPaths(env)) {
+    let rows
+    try { rows = sqliteRows(db, 'SELECT id, directory, time_created, time_updated FROM session ORDER BY time_updated;', env) } catch { continue }
+    for (const [id, directory, created, updated] of rows) {
+      if (!id) continue
+      sessions.push({ db, id, cwd: directory || null, time_created: Number(created) || 0, time_updated: Number(updated) || 0 })
+    }
+  }
+  return sessions.sort((a, b) => a.time_updated - b.time_updated)
+}
+
+export function readOpencodeSession(dbPath, sessionId, env = process.env) {
+  let sessionRows
+  try { sessionRows = sqliteRows(dbPath, `SELECT directory FROM session WHERE id = '${String(sessionId).replace(/'/g, "''")}';`, env) } catch { throw new Error('opencode session not found') }
+  const cwd = sessionRows[0]?.[0] || null
+  const rows = sqliteRows(dbPath, `SELECT m.id, m.data, p.data FROM message m LEFT JOIN part p ON p.message_id = m.id AND json_extract(p.data, '$.type') = 'text' WHERE m.session_id = '${String(sessionId).replace(/'/g, "''")}' ORDER BY m.time_created, m.id, p.time_created, p.id;`, env)
+  const byMessage = new Map()
+  for (const [mid, mdata, pdata] of rows) {
+    if (!mid) continue
+    if (!byMessage.has(mid)) {
+      let role = null
+      try { role = JSON.parse(mdata || '{}').role || null } catch { role = null }
+      byMessage.set(mid, { role, texts: [] })
+    }
+    if (!pdata) continue
+    let part
+    try { part = JSON.parse(pdata) } catch { continue }
+    if (part?.type === 'text' && typeof part.text === 'string' && part.text.trim()) byMessage.get(mid).texts.push(part.text)
+  }
+  const messages = []
+  const push = (role, parts) => {
+    const text = cleanText(parts.join('\n'))
+    if (!text || injected(text)) return
+    const last = messages[messages.length - 1]
+    if (last && last.role === role && last.text === text) return
+    messages.push({ role, text })
+  }
+  for (const { role, texts } of byMessage.values()) {
+    if (!['user', 'assistant'].includes(role) || !texts.length) continue
+    push(role, texts)
+  }
+  return { harness: 'opencode', id: String(sessionId), cwd, file: `${dbPath}#${sessionId}`, messages }
 }
 
 function count(regex, text) { return (String(text).match(regex) || []).length }
@@ -376,38 +442,35 @@ export function bumpMetrics(stateDir, delta) {
 
 function safeId(value) { return String(value).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80) || crypto.createHash('sha256').update(String(value)).digest('hex').slice(0, 16) }
 
+function opencodeSessionId(value) {
+  if (value.startsWith('opencode:')) return value.slice('opencode:'.length) || null
+  const base = path.basename(value)
+  return /^ses_[A-Za-z0-9]+$/.test(base) ? base : null
+}
+
 export function harvestScan(root, { harnesses = HARNESSES, session = null, minScore = 40, dryRun = false, now = Date.now(), stateDir = null, env = process.env } = {}) {
   assertStateOutside(root, stateDir)
   const roots = sessionRoots(env)
   const cursorFile = harvestDir(stateDir, 'cursor.json')
   const cursor = readJson(cursorFile, { version: 1, files: {} })
-  const targets = session
-    ? [{ harness: detectHarness(session, roots), file: path.resolve(session) }]
-    : harnesses.flatMap((harness) => listSessionFiles(harness, roots).map((file) => ({ harness, file })))
+  const sessionHarness = session ? detectHarness(session, roots) : null
+  const opencodeSession = session && !sessionHarness && harnesses.includes('opencode') ? opencodeSessionId(session) : null
+  const targets = opencodeSession
+    ? []
+    : session
+      ? [{ harness: sessionHarness, file: path.resolve(session) }]
+      : harnesses.flatMap((harness) => listSessionFiles(harness, roots).map((file) => ({ harness, file })))
   const report = { ok: true, dry_run: dryRun, min_score: minScore, scanned: 0, queued: [], below: 0, skipped_recent: 0, skipped_unchanged: 0, skipped_pending: 0, dropped_unsafe: 0 }
-  for (const target of targets) {
-    const { harness } = target
-    if (!harness) { report.ok = false; report.error = 'session file is outside known harness session roots'; continue }
-    let stat
-    let file
-    try { file = fs.realpathSync.native(target.file); stat = fs.statSync(file) } catch { continue }
-    const previous = cursor.files[file] || cursor.files[path.resolve(target.file)]
-    if (file !== path.resolve(target.file)) delete cursor.files[path.resolve(target.file)]
-    if (previous) cursor.files[file] = previous
-    if (previous && previous.size === stat.size && previous.mtimeMs === stat.mtimeMs) { report.skipped_unchanged += 1; continue }
-    if (!session && now - stat.mtimeMs < QUIET_MS) { report.skipped_recent += 1; continue }
-    if (!previous && !session && now - stat.mtimeMs > LOOKBACK_MS) continue
-    let parsed
-    try { parsed = readSession(harness, file) } catch { continue }
+  const queueParsed = (harness, parsed, previous, size, mtimeMs, key) => {
     const fresh = parsed.messages.slice(previous?.messages || 0)
     report.scanned += 1
-    cursor.files[file] = { size: stat.size, mtimeMs: stat.mtimeMs, messages: parsed.messages.length }
-    if (!fresh.length) continue
+    cursor.files[key] = { size, mtimeMs, messages: parsed.messages.length }
+    if (!fresh.length) return
     const scored = scoreSession(fresh)
-    if (scored.score < minScore) { report.below += 1; continue }
+    if (scored.score < minScore) { report.below += 1; return }
     const { excerpt, dropped_unsafe } = buildExcerpt(fresh)
     report.dropped_unsafe += dropped_unsafe
-    if (!excerpt || scanUnsafe(excerpt).length) { report.below += 1; continue }
+    if (!excerpt || scanUnsafe(excerpt).length) { report.below += 1; return }
     const entry = {
       version: 1,
       harness,
@@ -423,13 +486,54 @@ export function harvestScan(root, { harnesses = HARNESSES, session = null, minSc
     }
     const name = `${harness}-${safeId(parsed.id)}-m${previous?.messages || 0}.json`
     if (fs.existsSync(harvestDir(stateDir, 'queue', name))) {
-      if (previous) cursor.files[file] = previous
-      else delete cursor.files[file]
+      if (previous) cursor.files[key] = previous
+      else delete cursor.files[key]
       report.skipped_pending += 1
-      continue
+      return
     }
     report.queued.push({ name, source_ref: entry.source_ref, score: entry.score })
     if (!dryRun) writeJson(harvestDir(stateDir, 'queue', name), entry)
+  }
+  for (const target of targets) {
+    const { harness } = target
+    if (!harness) { report.ok = false; report.error = 'session file is outside known harness session roots'; continue }
+    let stat
+    let file
+    try { file = fs.realpathSync.native(target.file); stat = fs.statSync(file) } catch { continue }
+    const previous = cursor.files[file] || cursor.files[path.resolve(target.file)]
+    if (file !== path.resolve(target.file)) delete cursor.files[path.resolve(target.file)]
+    if (previous) cursor.files[file] = previous
+    if (previous && previous.size === stat.size && previous.mtimeMs === stat.mtimeMs) { report.skipped_unchanged += 1; continue }
+    if (!session && now - stat.mtimeMs < QUIET_MS) { report.skipped_recent += 1; continue }
+    if (!previous && !session && now - stat.mtimeMs > LOOKBACK_MS) continue
+    let parsed
+    try { parsed = readSession(harness, file) } catch { continue }
+    queueParsed(harness, parsed, previous, stat.size, stat.mtimeMs, file)
+  }
+  if (opencodeSession) {
+    const found = opencodeDbPaths(env).some((db) => {
+      let parsed
+      try { parsed = readOpencodeSession(db, opencodeSession, env) } catch { return false }
+      if (!parsed.messages.length) return false
+      const key = `opencode:${parsed.id}`
+      queueParsed('opencode', parsed, cursor.files[key], parsed.messages.length, now, key)
+      return true
+    })
+    if (!found) { report.ok = false; report.error = 'opencode session not found' }
+  } else if (!session && harnesses.includes('opencode')) {
+    let sessions = []
+    try { sessions = listOpencodeSessions(env) } catch { sessions = [] }
+    for (const item of sessions) {
+      const key = `opencode:${item.id}`
+      const previous = cursor.files[key]
+      if (now - item.time_updated < QUIET_MS) { report.skipped_recent += 1; continue }
+      if (!previous && now - item.time_updated > LOOKBACK_MS) continue
+      let parsed
+      try { parsed = readOpencodeSession(item.db, item.id, env) } catch { continue }
+      if (!parsed.messages.length) continue
+      if (previous && previous.messages === parsed.messages.length && previous.mtimeMs === item.time_updated) { report.skipped_unchanged += 1; continue }
+      queueParsed('opencode', { ...parsed, cwd: parsed.cwd || item.cwd }, previous, item.time_updated, item.time_updated, key)
+    }
   }
   for (const [file, value] of Object.entries(cursor.files)) if (now - value.mtimeMs > CURSOR_TTL_MS) delete cursor.files[file]
   if (!dryRun) {

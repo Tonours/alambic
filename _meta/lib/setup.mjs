@@ -13,7 +13,7 @@ const HOOK_MARKER = 'prompt-context.mjs'
 const HARVEST_SCRIPT = '_meta/hooks/harvest-hook.mjs'
 const DEFAULT_SCHEDULE = '05:15'
 const SCHEDULE_PATTERN = /^([01]?\d|2[0-3]):([0-5]\d)$/
-const SESSION_DIR_VARS = ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'PI_CODING_AGENT_DIR', 'MUSE_HOME']
+const SESSION_DIR_VARS = ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'PI_CODING_AGENT_DIR', 'MUSE_HOME', 'OPENCODE_DATA_DIR']
 const TEMPLATES = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../harness')
 export const USAGE = 'usage: alambic setup [--name <slug> [--vault <path>]] [--yes] [--dry-run] [--json] [--harness claude,codex,pi,opencode,cursor,muse|all|detected] [--mcp [--mcp-scope local|project|user] [--mcp-project <dir>]] [--prompt-hook] [--harvest-hook] [--schedule [HH:MM]] [--no-skill] [--no-mcp] [--no-shim] | --status | --uninstall [--only-mcp [--harness claude,codex,opencode,cursor,muse]] [--yes]'
 const MCP_SCOPES = ['local', 'project', 'user']
@@ -588,7 +588,7 @@ export function planSetup(context, selection) {
     if (features?.status === 0 && /^hooks\s+\S+\s+false\b/m.test(features.stdout)) warnings.push('codex hooks are disabled; enable with: codex features enable hooks')
     warnings.push('codex hook stays pending-trust until you approve it in codex /hooks')
   }
-  if (selection.components.harvest && !selection.harnesses.includes('claude')) warnings.push('the harvest hook is Claude-only; select the claude harness (Codex and Pi sessions are picked up by nightly)')
+  if (selection.components.harvest && !selection.harnesses.includes('claude')) warnings.push('the harvest hook is Claude-only; select the claude harness (Codex, Pi, Muse and Opencode sessions are picked up by nightly)')
   if (selection.components.mcp && selection.harnesses.includes('pi')) warnings.push('pi has no MCP support; pi gets the skill (and the hook when selected)')
   if (selection.components.mcp && selection.harnesses.includes('muse')) warnings.push('muse has no MCP support; muse gets the skill')
   return { vault: context.vault, node: context.node, selection, actions, warnings }
