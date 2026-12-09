@@ -838,6 +838,26 @@ ${'Moraine boulders accumulate cosmogenic nuclides so exposure ages follow from 
     fs.rmSync(stray)
     fs.rmSync(blameDraft)
 
+    const raceDraft = path.join(inbox, 'w-race-draft.md')
+    const bystander = path.join(inbox, 'b-bystander-draft.md')
+    const arrival = path.join(inbox, 's-arrival-draft.md')
+    fs.writeFileSync(raceDraft, draft('Loess plateau deposition', 'Loess plateau deposition follows wind blown silt accumulation over glacial cycles', 'vanished-note', 'Wind blown silt settles into thick loess sequences across glacial cycles.'))
+    fs.writeFileSync(bystander, 'bystander without frontmatter\n')
+    hooks.duringApply = () => {
+      if (!fs.existsSync(arrival)) fs.writeFileSync(arrival, 'arrived while the action applied\n')
+      fs.writeFileSync(bystander, 'bystander edited while the action applied\n')
+    }
+    let raced
+    try { raced = await run() } finally { hooks.duringApply = null }
+    const racedAction = raced.actions.find((item) => item.judgment?.path === 'docs/inbox/ai/w-race-draft.md')
+    assert(racedAction?.rolled_back === true && raced.ok === true, `the racing action is undone: ${JSON.stringify(racedAction?.error)}`)
+    assert(fs.existsSync(raceDraft), 'the undone draft is restored')
+    assert(fs.existsSync(arrival) && fs.readFileSync(arrival, 'utf8') === 'arrived while the action applied\n', 'a draft written during the action survives the undo')
+    assert(fs.readFileSync(bystander, 'utf8') === 'bystander edited while the action applied\n', 'a draft the action does not touch keeps its concurrent edit')
+    fs.rmSync(raceDraft)
+    fs.rmSync(arrival)
+    fs.rmSync(bystander)
+
     const conflictDraft = path.join(inbox, 'x-conflict-draft.md')
     fs.writeFileSync(conflictDraft, draft('Peat bog carbon accumulation', 'Peat bog carbon accumulation rates depend on water table depth and temperature', 'vanished-note', 'Peat accumulates carbon where waterlogged conditions slow decay.'))
     const conflictNote = path.join(undoVault, 'kb/peat-bog-carbon-accumulation.md')

@@ -48,11 +48,18 @@ function atomicJson(file, value) {
   fs.renameSync(temporary, file)
 }
 
-const SNAPSHOT_DIRS = ['kb', 'ref', 'docs/inbox']
+const SNAPSHOT_DIRS = ['kb', 'ref', 'docs/inbox/ai/processed']
 const GUARD_TTL_MS = 7 * 24 * 60 * 60 * 1000
 
-function snapshotVault(root) {
+function snapshotVault(root, drafts = []) {
   const files = new Map()
+  for (const draft of drafts) {
+    const file = path.join(root, draft)
+    try {
+      const stat = fs.statSync(file)
+      if (stat.isFile()) files.set(file, { bytes: fs.readFileSync(file), mode: stat.mode & 0o777 })
+    } catch {}
+  }
   for (const dir of SNAPSHOT_DIRS) {
     let names = []
     try { names = fs.readdirSync(path.join(root, dir), { recursive: true }) } catch { continue }
@@ -69,8 +76,8 @@ function snapshotVault(root) {
 
 const sameBytes = (a, b) => a !== undefined && b !== undefined && a.bytes.equals(b.bytes)
 
-function restoreVault(root, before, after) {
-  const current = snapshotVault(root)
+function restoreVault(root, before, after, drafts) {
+  const current = snapshotVault(root, drafts)
   const relative = (file) => path.relative(root, file)
   const created = [...after.keys()].filter((file) => !before.has(file))
   const rewritten = [...before.keys()].filter((file) => !sameBytes(before.get(file), after.get(file)))
@@ -92,20 +99,21 @@ function restoreVault(root, before, after) {
 }
 
 /** Test seam: `afterApply` runs between the post-apply snapshot and the health check. */
-export const hooks = { afterApply: null }
+export const hooks = { afterApply: null, duringApply: null }
 
-function applyGuarded(root, apply) {
-  const before = snapshotVault(root)
+function applyGuarded(root, apply, drafts = []) {
+  const before = snapshotVault(root, drafts)
   let result
   let thrown = null
   try { result = apply() } catch (error) { thrown = error }
-  const after = snapshotVault(root)
+  hooks.duringApply?.()
+  const after = snapshotVault(root, drafts)
   hooks.afterApply?.()
   const health = thrown ? null : postApplyHealth(root)
   if (health?.ok) return { result, health, rolledBack: false }
   const error = oneLine(thrown ? thrown.message : health.first_error)
   try {
-    restoreVault(root, before, after)
+    restoreVault(root, before, after, drafts)
   } catch (failure) {
     return { result, health, error, rolledBack: true, restoreError: oneLine(failure.message) }
   }
@@ -508,7 +516,7 @@ export async function runSidekick(root, {
         walkRemaining -= 1
         continue
       }
-      const guarded = applyGuarded(root, () => applyFreeformPromote(root, judgment))
+      const guarded = applyGuarded(root, () => applyFreeformPromote(root, judgment), [judgment.path])
       const result = guarded.result
       if (guarded.rolledBack) {
         if (guarded.restored?.ok) {
