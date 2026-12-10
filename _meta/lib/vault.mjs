@@ -689,6 +689,34 @@ function rareTerms(words, notes, matchers) {
   return rare
 }
 
+/**
+ * Capitalised query words after the first one ("OpenAI", "Tuesday") that the
+ * vault rarely mentions: the names a question is about. Used only to gate
+ * multi-term hits, never to score them.
+ */
+function rareNames(query, words, notes, matchers) {
+  if (words.length < 2) return new Set()
+  const capitalised = new Set(
+    query.split(/[^\p{L}\p{N}_-]+/u).filter(Boolean).slice(1)
+      .filter((token) => /\p{Lu}/u.test(token))
+      .flatMap((token) => queryTerms(token)),
+  )
+  const ceiling = Math.max(RARE_TERM_MIN_DF, Math.ceil(notes.length * RARE_TERM_DF_RATIO))
+  const names = new Set()
+  for (const word of words) {
+    if (!capitalised.has(word)) continue
+    const count = matchers.get(word)
+    let df = 0
+    for (const note of notes) {
+      const { title, aliases, tags, summary, body } = note.search
+      if (count(title) || count(summary) || count(body) || aliases.some((value) => count(value)) || tags.some((value) => count(value))) df += 1
+      if (df > ceiling) break
+    }
+    if (df <= ceiling) names.add(word)
+  }
+  return names
+}
+
 function terms(query) { return queryTerms(query) }
 function searchablePhrase(value) { return terms(value).join(' ') }
 function collectionFor(note) { return note.path.startsWith('docs/') ? 'docs' : 'durable' }
@@ -845,6 +873,7 @@ export function queryVault(root, query, { includeDocs = false, limit = 5, includ
   const matchers = new Map(words.map((word) => [word, termMatcher(word)]))
   const rare = words.length === 1 ? rareTerms(words, notes, matchers) : new Set()
   const distinctive = (term) => isDistinctiveTerm(term) || rare.has(term)
+  const named = rareNames(query, words, notes, matchers)
   const candidates = notes.map((note) => {
     const { title, aliases, tags, summary, body } = note.search
     const collection = collectionFor(note)
@@ -921,6 +950,8 @@ export function queryVault(root, query, { includeDocs = false, limit = 5, includ
     const minMatched = words.length >= 5 ? 3 : 2
     if (matchedTerms.size < minMatched) return false
     if (coverage < 0.4) return false
+    const missesEveryName = named.size >= 2 && ![...matchedTerms].some((term) => named.has(term))
+    if (missesEveryName && coverage < 0.6) return false
     // One short title/tag/summary token ("fix", "test", "lint") must not waive
     // the 0.6 coverage bar. A longer content word, or two strong-field terms,
     // still anchors a paraphrase at the 0.4 bar.
