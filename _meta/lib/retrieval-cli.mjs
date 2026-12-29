@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { parseRetrievalArgs } from './retrieval-args.mjs'
 import { typesafeHealth } from './typesafe-judge.mjs'
 import { buildManifest, buildRoutingCatalog, contextPack, readVaultDocument, retrievalHealth } from './vault.mjs'
 
@@ -26,6 +27,11 @@ export function compactRoute(route) {
 }
 
 export async function runRetrievalCommand({ root, command, args, cli = 'alambic', agentEntry = DEFAULT_AGENT_ENTRY }) {
+  const parsed = ['query', 'context', 'session'].includes(command) ? parseRetrievalArgs(command, args, cli) : null
+  if (parsed?.help) {
+    write(parsed.usage)
+    return true
+  }
   if (!fs.existsSync(path.join(root, 'kb'))) throw new Error(`no kb/ under ${root}; not an alambic vault (check ALAMBIC_ROOT)`)
   const semanticVault = () => import('./semantic-vault.mjs')
   const has = (flag) => {
@@ -43,25 +49,20 @@ export async function runRetrievalCommand({ root, command, args, cli = 'alambic'
   }
 
   if (command === 'query') {
-    const json = has('--json')
-    const explain = has('--explain')
-    const includeDocs = has('--include-docs')
-    const limit = Number(option('--limit', 5))
-    const query = args.join(' ')
-    if (!query) throw new Error(`usage: ${cli} query [--json] [--explain] [--include-docs] [--limit N] <terms>`)
+    const { options, query, usage } = parsed
+    const { '--json': json, '--explain': explain = false, '--include-docs': includeDocs = false } = options
+    const limit = '--limit' in options ? Number(options['--limit']) : 5
+    if (!query) throw new Error(usage)
     const semantic = await (await semanticVault()).queryVaultWithJev(root, query, { includeDocs, limit })
     const { results } = semantic
     if (json && explain) write({ query, include_docs: includeDocs, retrieval: retrievalHealth(root), semantic: semantic.semantic, results }, true)
     else if (json) writeCompact(results.map(({ path: notePath, title, status, score }) => ({ path: notePath, title, status, score })))
     else write(results.map((x) => `${x.semantic?.score ?? x.score}\t${x.path}\t${x.title}\t${(x.reasons || []).join(',')}`).join('\n'))
   } else if (command === 'context') {
-    const json = has('--json')
-    const explain = has('--explain')
-    const includeDocs = has('--include-docs')
-    const l0 = has('--l0')
-    const maxTokens = Number(option('--max-tokens', 2500))
-    const query = args.join(' ')
-    if (!query) throw new Error(`usage: ${cli} context [--json] [--explain] [--include-docs] [--max-tokens N] [--l0] <terms>`)
+    const { options, query, usage } = parsed
+    const { '--json': json, '--explain': explain = false, '--include-docs': includeDocs = false, '--l0': l0 = false } = options
+    const maxTokens = '--max-tokens' in options ? Number(options['--max-tokens']) : 2500
+    if (!query) throw new Error(usage)
     const pack = includeDocs
       ? contextPack(root, query, { includeDocs, maxTokens, l0, explain })
       : await (await semanticVault()).contextPackWithJev(root, query, { maxTokens, l0, explain })
@@ -94,11 +95,11 @@ export async function runRetrievalCommand({ root, command, args, cli = 'alambic'
     if (json) writeCompact(result)
     else write(result.abstained ? '' : `${result.topics.join(',')}\t${result.query}`)
   } else if (command === 'session') {
-    const json = has('--json')
-    const l0 = has('--l0')
-    const maxTokens = Number(option('--max-tokens', '2500'))
-    const query = args.join(' ').trim()
-    if (!query) throw new Error(`usage: ${cli} session [--json] [--max-tokens N] [--l0] <question>`)
+    const { options, usage } = parsed
+    const { '--json': json, '--l0': l0 = false } = options
+    const maxTokens = '--max-tokens' in options ? Number(options['--max-tokens']) : 2500
+    const query = parsed.query.trim()
+    if (!query) throw new Error(usage)
     const { contextPackWithJev, routeVaultWithJev } = await semanticVault()
     const { loopHealth } = await import('./loop-health.mjs')
     const nightly = (await loopHealth(root)).warnings

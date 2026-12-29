@@ -20,12 +20,16 @@ const coldRuns = Number(option('--cold-runs', 3))
 const maxTokens = '2500'
 const PROVIDER_FAILURES = new Set(['authentication_failed', 'rate_limited', 'timeout', 'connection_failed', 'provider_rejected', 'invalid_response', 'provider_unavailable'])
 
+// `--vault` can name an older engine, which searches `--` as text.
+const readsSeparator = fs.existsSync(path.join(vault, '_meta/lib/retrieval-args.mjs'))
+const text = (query) => (readsSeparator ? ['--', query] : [query])
+
 const COMMANDS = {
-  query: (query) => ['query', '--json', query],
-  context: (query) => ['context', '--json', '--max-tokens', maxTokens, query],
-  session: (query) => ['session', '--json', '--max-tokens', maxTokens, query],
+  query: (query) => ['query', '--json', ...text(query)],
+  context: (query) => ['context', '--json', '--max-tokens', maxTokens, ...text(query)],
+  session: (query) => ['session', '--json', '--max-tokens', maxTokens, ...text(query)],
   route: (query) => ['route', '--json', query],
-  jev_cost: (query) => ['query', '--explain', '--json', query],
+  jev_cost: (query) => ['query', '--explain', '--json', ...text(query)],
 }
 
 const probes = fs.readFileSync(probesFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line))

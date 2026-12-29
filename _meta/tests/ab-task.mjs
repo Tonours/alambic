@@ -119,7 +119,7 @@ function readProbes(file, n) {
 }
 
 function contextPack(vault, query) {
-  const result = spawnSync(process.execPath, [ENGINE, 'context', '--json', query], {
+  const result = spawnSync(process.execPath, [ENGINE, 'context', '--json', '--', query], {
     encoding: 'utf8',
     cwd: os.tmpdir(),
     env: { ...process.env, ALAMBIC_ROOT: vault },
