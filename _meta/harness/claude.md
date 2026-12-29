@@ -11,7 +11,7 @@ pointer to `alambic session` after each compaction.
 Inside the vault, `CLAUDE.md` is the contract:
 
 ```bash
-_meta/alambic session --json --max-tokens 2500 -- "<question>"
+_meta/alambic session --json --max-tokens 2500 "<question>"
 ```
 
 MCP: four read tools plus `vault_capture` and `vault_feedback`, which stage
