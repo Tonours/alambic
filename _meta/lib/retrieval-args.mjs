@@ -16,17 +16,20 @@ const COMMANDS = {
   },
 }
 
+const HELP = ['--help', '-h']
+
 export function optionArgs(args) {
   const end = args.indexOf('--')
   return end < 0 ? args : args.slice(0, end)
 }
 
 export function asksHelp(args) {
-  return optionArgs(args).some((arg) => arg === '--help' || arg === '-h')
+  return optionArgs(args).some((arg) => HELP.includes(arg))
 }
 
 /**
  * Options are read before the first `--`; everything after it is query text.
+ * An unknown option is refused even next to `--help`, so a typo never exits 0.
  * `options` holds only what was given, so callers keep their own defaults.
  */
 export function parseRetrievalArgs(command, args, cli = 'alambic') {
@@ -34,12 +37,12 @@ export function parseRetrievalArgs(command, args, cli = 'alambic') {
   const usage = `usage: ${cli} ${spec.usage}`
   const head = optionArgs(args)
   const literal = args.slice(head.length + 1)
-  if (asksHelp(args)) return { help: true, usage, options: {}, query: '' }
 
   const refuse = (arg) => { throw new Error(`unknown option '${arg}'\n${usage}`) }
   const options = {}
   // Flags go first: `--max-tokens --json 200` has always read 200 as the value.
   let rest = head.filter((arg) => {
+    if (HELP.includes(arg)) return false
     if (!spec.flags.includes(arg)) return true
     options[arg] = true
     return false
@@ -54,5 +57,5 @@ export function parseRetrievalArgs(command, args, cli = 'alambic') {
   }
   const unknown = rest.find((arg) => arg.startsWith('-'))
   if (unknown !== undefined) refuse(unknown)
-  return { help: false, usage, options, query: [...rest, ...literal].join(' ') }
+  return { help: asksHelp(args), usage, options, query: [...rest, ...literal].join(' ') }
 }

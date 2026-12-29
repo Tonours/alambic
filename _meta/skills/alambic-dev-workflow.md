@@ -5,8 +5,8 @@ Use when durable memory, past decisions, or compiled wiki notes may matter.
 From the vault root (or with `ALAMBIC_ROOT` set):
 
 ```bash
-_meta/alambic session --json --max-tokens 2500 "<task question>"
-_meta/alambic context --json --max-tokens 2500 "<task question>"
+_meta/alambic session --json --max-tokens 2500 -- "<task question>"
+_meta/alambic context --json --max-tokens 2500 -- "<task question>"
 _meta/validate-kb.sh && _meta/alambic lint --check
 _meta/alambic feedback --status hit|miss|stale|wrong
 npm run mcp

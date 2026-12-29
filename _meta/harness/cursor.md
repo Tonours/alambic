@@ -11,5 +11,5 @@ Runtime behavior in a live Cursor session is not verified by the test suite.
 Inside the vault, use `AGENTS.md`:
 
 ```bash
-_meta/alambic session --json --max-tokens 2500 "<question>"
+_meta/alambic session --json --max-tokens 2500 -- "<question>"
 ```

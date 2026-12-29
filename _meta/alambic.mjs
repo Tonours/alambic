@@ -707,7 +707,7 @@ try {
         review_due: reviewDue,
         next_actions: [
           pending.length ? `Review ${pending.length} shadow proposal(s) with: _meta/alambic review --proposal FILE --decision accept|reject --reason "…"` : 'No pending shadow proposals — run: _meta/alambic loop --ci',
-          'Before non-trivial work: _meta/alambic context --max-tokens 2500 "<question>"',
+          'Before non-trivial work: _meta/alambic context --max-tokens 2500 -- "<question>"',
           'After retrieval outcomes: _meta/alambic feedback --status hit|miss|stale|wrong (counts as human only from a terminal; otherwise agent feedback)',
           'Automated hygiene: _meta/alambic loop --ci  (or the GitHub Actions ci workflow)',
           applyUnlock ? 'Class B unlock is YES — still prefer review receipts before any distill --apply experiment' : 'Class A/A2: local nightly writer (alambic nightly --push); Class B distill --apply remains DISABLED (shadow-apply-gate)',
