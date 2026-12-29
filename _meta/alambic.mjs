@@ -31,10 +31,12 @@ import {
 } from './lib/vault.mjs'
 import { buildGraph } from './lib/graph-builder.mjs'
 import { checkGraphLint } from './lib/graph-linter.mjs'
+import { asksHelp, optionArgs, parseRetrievalArgs } from './lib/retrieval-args.mjs'
 
 const ROOT = process.env.ALAMBIC_ROOT ? path.resolve(process.env.ALAMBIC_ROOT) : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const args = process.argv.slice(2)
 const command = args.shift() || 'help'
+const attentionSession = command === 'session' && optionArgs(args).includes('--attention') && !asksHelp(args)
 const RETRIEVAL_COMMANDS = new Set(['query', 'context', 'read', 'health', 'routing-catalog', 'route', 'session'])
 const COMMAND_GROUPS = [
   ['Setup and health', [
@@ -280,7 +282,7 @@ try {
   if (command === 'help' || command === '--help' || command === '-h') {
     const width = Math.max(...COMMAND_GROUPS.flatMap(([, entries]) => entries.map(([name]) => name.length)))
     output(['usage: alambic <command> [options]', ...COMMAND_GROUPS.flatMap(([group, entries]) => ['', `${group}:`, ...entries.map(([name, text]) => `  ${name.padEnd(width)}  ${text}`)])].join('\n'))
-  } else if (RETRIEVAL_COMMANDS.has(command) && !(command === 'session' && args.includes('--attention'))) {
+  } else if (RETRIEVAL_COMMANDS.has(command) && !attentionSession) {
     const { runRetrievalCommand } = await import('./lib/retrieval-cli.mjs')
     await runRetrievalCommand({ root: ROOT, command, args })
   } else if (command === 'setup') {
@@ -762,13 +764,12 @@ try {
       }
       if (!validation.ok) process.exitCode = 1
     }
-  } else if (command === 'session' && args.includes('--attention')) {
-    const json = has('--json')
-    has('--attention')
-    const l0 = has('--l0')
-    const maxTokens = Number(option('--max-tokens', '2500'))
-    const query = args.join(' ').trim()
-    if (l0) throw new Error('--l0 cannot be combined with --attention')
+  } else if (attentionSession) {
+    const { options, query: text } = parseRetrievalArgs(command, args)
+    const json = Boolean(options['--json'])
+    const maxTokens = '--max-tokens' in options ? Number(options['--max-tokens']) : 2500
+    const query = text.trim()
+    if (options['--l0']) throw new Error('--l0 cannot be combined with --attention')
     const { createAttentionService } = await import('./lib/attention/index.mjs')
     const { buildAttentionSessionPack } = await import('./lib/attention/compile.mjs')
     const service = createAttentionService({ root: ROOT })

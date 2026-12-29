@@ -56,6 +56,9 @@ _meta/alambic help                            # every command, grouped
 npm test                                      # full offline suite, no key needed
 ```
 
+`session`, `context` and `query` print their options with `--help` and refuse an
+unknown one. Put `--` before a question that starts with `-`.
+
 npm shortcuts: `status`, `doctor`, `setup`, `validate`, `lint`, `session`,
 `mcp`, `loop`, `nightly:dry`, `harvest`, `harvest:scan`, `sidekick`,
 `enrich`, `attention`, `eval:freeze`.
