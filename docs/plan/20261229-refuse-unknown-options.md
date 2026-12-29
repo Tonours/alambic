@@ -6,7 +6,7 @@
 - Source plan SHA-256: `ce507992fb9365e09a7397e4bda06a522631fd7bc3c892e6f9f706bd7a6e1868`
 - Status: IMPLEMENTED
 - Tier: standard; review: single
-- Commit / branch: `3a5f0c1` on `fleet/tjrwew3rv4-refuse-unknown-options`, [PR 65](https://github.com/Tonours/alambic/pull/65)
+- Commit / branch: `3a5f0c1` on `refuse-unknown-options`, PR 65
 - Workflow initiative: none
 
 ## Outcome
