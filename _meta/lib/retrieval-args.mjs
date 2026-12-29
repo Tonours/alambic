@@ -50,7 +50,11 @@ export function parseRetrievalArgs(command, args, cli = 'alambic') {
   for (const name of spec.values) {
     for (let index = rest.indexOf(name); index >= 0; index = rest.indexOf(name)) {
       const value = rest[index + 1]
-      if (value?.startsWith('-') && Number.isNaN(Number(value))) refuse(value)
+      if (value === name) { // no value given here: the next occurrence carries it
+        rest = rest.toSpliced(index, 1)
+        continue
+      }
+      if (value?.startsWith('-') && !Number.isFinite(Number(value))) refuse(value)
       if (!(name in options)) options[name] = value
       rest = rest.toSpliced(index, 2)
     }

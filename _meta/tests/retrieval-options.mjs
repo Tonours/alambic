@@ -64,7 +64,7 @@ function fixtureVault(name) {
 
 const groups = [
   () => Promise.all([
-    helps(['session', '--help']), helps(['session', '-h']), helps(['session', '--attention', '--help']),
+    helps(['session', '--help']), helps(['session', '-h']), helps(['session', '--attention', '--help']), helps(['session', '--attention', '-h']),
     helps(['context', '--help']), helps(['context', '-h']), helps(['context', '--json', 'retrieval', '--help']),
     helps(['query', '--help']), helps(['query', '-h']),
   ]),
@@ -78,6 +78,8 @@ const groups = [
     refuses(['query', '--limit=2', 'retrieval'], '--limit=2'),
     refuses(['query', '-x', 'retrieval'], '-x'),
     refuses(['query', '--limit', '--bogus', 'retrieval'], '--bogus'),
+    refuses(['query', '--limit', '-Infinity', 'retrieval'], '-Infinity'),
+    refuses(['context', '--max-tokens', '-1e999', 'retrieval'], '-1e999'),
     refuses(['session', '--attention', '--bogus', 'retrieval'], '--bogus'),
   ]),
   // Help never hides an unknown option, on either side of it. No kb/ here: a refusal comes before the vault.
@@ -86,7 +88,9 @@ const groups = [
     refuses(['query', '-h', '--bogus'], '--bogus', { ALAMBIC_ROOT: empty }),
     refuses(['session', '--help', '--explain'], '--explain', { ALAMBIC_ROOT: empty }),
     refuses(['session', '--attention', '--help', '--bogus'], '--bogus', { ALAMBIC_ROOT: empty }),
+    refuses(['session', '--attention', '-h', '--bogus'], '--bogus', { ALAMBIC_ROOT: empty }),
     helps(['query', '--limit', '--help']),
+    helps(['query', '--limit', '--limit', '2', 'retrieval', '--help']),
   ]),
   async () => {
     const clash = await run(['session', '--attention', '--l0', 'retrieval'])
@@ -117,6 +121,20 @@ const groups = [
     const bench = await spawned(process.execPath, [path.join(root, '_meta/tests/bench.mjs'), '--vault', root, '--probes', probes, '--no-key', '--cold-runs', '0'])
     assert.equal(bench.status, 0, bench.stderr)
     for (const [name, { failures }] of Object.entries(JSON.parse(bench.stdout).commands)) assert.equal(failures, 0, `bench ${name}`)
+
+    // An engine without the option parser searches `--` as text: it must get the probe verbatim.
+    const older = path.join(empty, 'older')
+    const calls = path.join(older, 'calls.jsonl')
+    fs.mkdirSync(path.join(older, '_meta'), { recursive: true })
+    fs.writeFileSync(path.join(older, '_meta/alambic.mjs'), `import fs from 'node:fs'\nfs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(process.argv.slice(2)) + '\\n')\nconsole.log('[]')\n`)
+    const legacy = await spawned(process.execPath, [path.join(root, '_meta/tests/bench.mjs'), '--vault', older, '--probes', probes, '--no-key', '--cold-runs', '0'])
+    assert.equal(legacy.status, 0, legacy.stderr)
+    const received = fs.readFileSync(calls, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+    assert.equal(received.length, 5)
+    for (const argv of received) {
+      assert.equal(argv.at(-1), '-fixture marker')
+      assert.ok(!argv.includes('--'), argv.join(' '))
+    }
   },
   async () => {
     const [a, b] = ['fixture-a', 'fixture-b'].map(fixtureVault)
@@ -126,6 +144,7 @@ const groups = [
   },
   () => Promise.all([
     sameOutput(['query', '--json', '--limit', '2', 'retrieval'], ['query', 'retrieval', '--limit', '2', '--json', '--json']),
+    sameOutput(['query', '--json', '--limit', '2', 'retrieval'], ['query', '--json', '--limit', '--limit', '2', 'retrieval']),
     sameOutput(['context', '--json', '--max-tokens', '600', 'retrieval'], ['context', 'retrieval', '--max-tokens', '--json', '600']),
     (async () => assert.equal(JSON.parse(await ok(['query', '--json', '--limit', '1', 'retrieval'])).length, 1))(),
     (async () => assert.equal(await reportedQuery(['session', '--json', 'multi-harness', 'access']), 'multi-harness access'))(),

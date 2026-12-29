@@ -20,8 +20,9 @@ const coldRuns = Number(option('--cold-runs', 3))
 const maxTokens = '2500'
 const PROVIDER_FAILURES = new Set(['authentication_failed', 'rate_limited', 'timeout', 'connection_failed', 'provider_rejected', 'invalid_response', 'provider_unavailable'])
 
-// Only when needed: `--vault` can name an older engine, which searches `--` as text.
-const text = (query) => (query.startsWith('-') ? ['--', query] : [query])
+// `--vault` can name an older engine, which searches `--` as text.
+const readsSeparator = fs.existsSync(path.join(vault, '_meta/lib/retrieval-args.mjs'))
+const text = (query) => (readsSeparator ? ['--', query] : [query])
 
 const COMMANDS = {
   query: (query) => ['query', '--json', ...text(query)],
