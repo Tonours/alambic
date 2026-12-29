@@ -26,7 +26,13 @@ expect_err() {
 sync() { "$VAULT/_meta/engine-sync.sh" "$@"; }
 mode_of() { node -e 'process.stdout.write((fs.statSync(process.argv[1]).mode & 0o777).toString(8))' "$1"; }
 lock_field() { node -e 'const l=JSON.parse(fs.readFileSync(process.argv[1]));process.stdout.write(String(eval(process.argv[2])))' "$VAULT/_meta/engine.lock.json" "$1"; }
+left_out() { printf 'engine-sync tests: left out on a case-insensitive volume: %s\n' "$1"; }
 commit_source() { git -C "$SRC" add -A && git -C "$SRC" commit -q -m "$1"; }
+
+# Probed where the fixtures live: the repository can be on another volume.
+printf 'probe\n' >"$TEMP/case-probe"
+case_insensitive=false
+if [ -e "$TEMP/CASE-PROBE" ]; then case_insensitive=true; fi
 
 mkdir -p "$SRC/_meta/lib" "$SRC/_meta/sub" "$SRC/_meta/evals" "$SRC/.github/workflows"
 cp "$ROOT/_meta/engine-sync.sh" "$SRC/_meta/engine-sync.sh"
@@ -259,14 +265,31 @@ expect_err "lock with a path outside the set, overwrite-local" "dropped lock ent
 [ "$(lock_field '"../escape.txt" in l.files')" = false ] || fail "dropped entry still in lock"
 
 printf 'alpha v2\n' >"$SRC/_meta/a.txt"
-mkdir -p "$SRC/_meta/Evals"
-printf 'upstream\n' >"$SRC/_meta/Evals/x.json"
-printf 'upstream\n' >"$SRC/_meta/Enrich-Ledger.json"
+if "$case_insensitive"; then
+  # The working tree cannot hold both names, but a commit can, and the sync reads the commit.
+  # The ledger variant keeps the bytes of its twin, or every later clone of the source would be dirty.
+  left_out 'case variants of vault data beside the originals in the working tree of the source (one name, one file); they are committed through the git index instead'
+  git -C "$SRC" update-index --add --cacheinfo "100644,$(printf 'upstream\n' | git -C "$SRC" hash-object -w --stdin),_meta/Evals/x.json"
+  git -C "$SRC" update-index --add --cacheinfo "100644,$(git -C "$SRC" rev-parse HEAD:_meta/enrich-ledger.json),_meta/Enrich-Ledger.json"
+  git -C "$SRC" update-index --skip-worktree _meta/Evals/x.json _meta/Enrich-Ledger.json
+else
+  mkdir -p "$SRC/_meta/Evals"
+  printf 'upstream\n' >"$SRC/_meta/Evals/x.json"
+  printf 'upstream\n' >"$SRC/_meta/Enrich-Ledger.json"
+fi
 commit_source five
+[ "$(git -C "$SRC" ls-tree -r --name-only HEAD | grep -cx -e '_meta/Evals/x.json' -e '_meta/Enrich-Ledger.json')" = 2 ] || fail "setup: the source commit should hold the case variants"
 cp "$SRC/_meta/a.txt" "$VAULT/_meta/a.txt"
 expect_status 0 "plain sync after a half-done sync" sync --from "$SRC"
 [ "$(lock_field 'Object.keys(l.files).filter((f) => /evals|enrich-ledger/i.test(f)).length')" = 0 ] || fail "case variants of vault data entered the lock"
-[ ! -e "$VAULT/_meta/Evals" ] && [ ! -e "$VAULT/_meta/Enrich-Ledger.json" ] || fail "case variants of vault data were copied"
+if "$case_insensitive"; then
+  left_out "no path _meta/Evals or _meta/Enrich-Ledger.json in the vault (each resolves to the vault's own file); directory listings and contents are checked instead"
+  if ls -A "$VAULT/_meta" | grep -qx -e Evals -e Enrich-Ledger.json; then fail "case variants of vault data were copied"; fi
+  [ "$(ls -A "$VAULT/_meta/evals")" = case.json ] || fail "case variants of vault data were copied into evals"
+  [ "$(cat "$VAULT/_meta/enrich-ledger.json")" = "vault ledger" ] || fail "enrich ledger touched by a case variant"
+else
+  [ ! -e "$VAULT/_meta/Evals" ] && [ ! -e "$VAULT/_meta/Enrich-Ledger.json" ] || fail "case variants of vault data were copied"
+fi
 [ "$(cat "$VAULT/_meta/evals/case.json")" = "vault eval" ] || fail "vault evals touched by a case variant"
 
 printf 'one\n' >"$VAULT/_meta/stray.txt"
@@ -305,7 +328,12 @@ expect_status 0 "sync adds Foo.mjs" sync --from "$SRC"
 git -C "$SRC" mv _meta/lib/Foo.mjs _meta/lib/foo.mjs
 commit_source seven
 expect_status 0 "case-only rename on a case-insensitive filesystem" env ALAMBIC_ENGINE_SYNC_CASE=insensitive "$VAULT/_meta/engine-sync.sh" --from "$SRC"
-[ -f "$VAULT/_meta/lib/foo.mjs" ] && [ -f "$VAULT/_meta/lib/Foo.mjs" ] || fail "case-only rename removed a file"
+if "$case_insensitive"; then
+  left_out 'Foo.mjs and foo.mjs both kept after a case-only rename (one name, one file); that single file is checked instead'
+  [ "$(ls -A "$VAULT/_meta/lib" | grep -icx 'foo.mjs')" = 1 ] && [ "$(cat "$VAULT/_meta/lib/foo.mjs")" = Foo ] || fail "case-only rename removed the file"
+else
+  [ -f "$VAULT/_meta/lib/foo.mjs" ] && [ -f "$VAULT/_meta/lib/Foo.mjs" ] || fail "case-only rename removed a file"
+fi
 [ "$(lock_field '"_meta/lib/foo.mjs" in l.files && !("_meta/lib/Foo.mjs" in l.files)')" = true ] || fail "lock not truthful after a case-only rename: $(lock_field 'Object.keys(l.files).join(",")')"
 expect_status 0 "check after the case-only rename" sync --check --from "$SRC"
 
